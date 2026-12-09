@@ -189,6 +189,8 @@ Docker 的精简镜像包含 FFmpeg 和中英文 Tesseract，但默认关闭 ASR
 | `OCR_LANGUAGES` | `chi_sim+eng` | Tesseract 语言组合 |
 | `KEEP_FRAMES` | `true` | 是否保留 JPEG 抽帧。11434 设置为 `false`，由 FFmpeg 和 OCR 临时使用帧图，原文、指纹和时间戳保留。SSCD 在需要时从原片临时补抽帧。 |
 | `JOBS_DIR` | `data/jobs` | HTTP 任务根目录 |
+| `JOBS_SCRATCH_DIR` | 未设置 | 启用 MySQL 和对象存储时的原片上传暂存目录，可指向 RAM 盘。任务状态和分析产物仍写入 `JOBS_DIR`。 |
+| `LOCAL_MEDIA_DIR` | 未设置 | 批量入库登记已有原片时允许访问的根目录。原片版本通过文件大小和修改时间检查。 |
 | `REFERENCE_DB` | `data/reference-library.sqlite3` | 本地参考库，默认与任务根目录同一父目录 |
 | `MAX_UPLOAD_BYTES` | `2147483648` | HTTP 上传大小上限 |
 

@@ -228,10 +228,13 @@ class AnalysisConfig:
 class ServiceConfig:
     jobs_dir: Path = Path("data/jobs")
     max_upload_bytes: int = 2 * 1024 * 1024 * 1024
+    jobs_scratch_dir: Path | None = None
 
     @classmethod
     def from_env(cls) -> "ServiceConfig":
+        scratch_dir = os.getenv("JOBS_SCRATCH_DIR")
         return cls(
             jobs_dir=Path(os.getenv("JOBS_DIR", "data/jobs")),
             max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024 * 1024))),
+            jobs_scratch_dir=Path(scratch_dir) if scratch_dir else None,
         )

@@ -50,6 +50,7 @@ def _run_job(
     video_path: Path, output_dir: Path, status_path: Path, job_id: str,
     library: ReferenceLibrary, reference: tuple[str | None, str, dict, str | None, str | None] | None,
     ocr_region: str | None = None, separate_bgm: bool | None = None, ocr_light_text: bool | None = None,
+    *, upload_workspace: tempfile.TemporaryDirectory | None = None,
 ) -> None:
     metadata = {"job_id": job_id, "filename": video_path.name, "kind": "reference" if reference else "query"}
     storage = library.storage
@@ -107,7 +108,7 @@ def _run_job(
             _store_comparison(storage, output_dir, job_id, report)
         update({"status": "completed", "manifest": "output/manifest.json",
                 "warning_count": len(manifest.get("warnings", [])) + len(warnings), "warnings": warnings})
-        if storage is not None:
+        if storage is not None and upload_workspace is None:
             try:
                 video_path.unlink(missing_ok=True)
             except OSError:
@@ -118,6 +119,9 @@ def _run_job(
             update({"status": "failed", "error": str(exc)})
         except Exception:
             logger.exception("任务 %s 失败状态写入数据库失败", job_id)
+    finally:
+        if upload_workspace is not None:
+            upload_workspace.cleanup()
 
 
 def _store_comparison(storage, output_dir: Path, job_id: str, report: dict):
@@ -188,6 +192,9 @@ def create_app():
     service.jobs_dir.mkdir(parents=True, exist_ok=True)
     library_path = Path(os.getenv("REFERENCE_DB", str(service.jobs_dir.parent / "reference-library.sqlite3")))
     storage = RemoteStorage.from_env()
+    upload_scratch_dir = service.jobs_scratch_dir if storage is not None else None
+    if upload_scratch_dir is not None:
+        upload_scratch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     index = MilvusFrameIndex.from_env(service.jobs_dir, asset_locations=storage is not None)
     text_index = TextIndex.from_env(service.jobs_dir)
     if text_index is not None:
@@ -274,54 +281,65 @@ def create_app():
             raise HTTPException(status_code=422, detail="添加作品资料时请填写剧名")
         job_id = uuid.uuid4().hex
         job_root = (service.jobs_dir / job_id).resolve()
-        input_dir = job_root / "input"
         output_dir = job_root / "output"
-        input_dir.mkdir(parents=True, exist_ok=False)
         filename = _safe_filename(video.filename)
-        video_path = input_dir / filename
         size = 0
         cover_path = None
+        upload_workspace = None
+        job_root.mkdir()
         try:
-            if library_cover:
-                cover_bytes, suffix = await _read_cover(library_cover)
-                cover_path = f"series-cover.{suffix}"
-                output_dir.mkdir(exist_ok=True)
-                (output_dir / cover_path).write_bytes(cover_bytes)
-            with video_path.open("wb") as handle:
-                while chunk := await video.read(1024 * 1024):
-                    size += len(chunk)
-                    if size > service.max_upload_bytes:
-                        raise HTTPException(
-                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            detail=f"upload exceeds MAX_UPLOAD_BYTES={service.max_upload_bytes}",
-                        )
-                    handle.write(chunk)
-        except Exception:
+            try:
+                if upload_scratch_dir is not None:
+                    upload_workspace = tempfile.TemporaryDirectory(
+                        dir=upload_scratch_dir, prefix=f"{job_id}-", ignore_cleanup_errors=True,
+                    )
+                    input_dir = Path(upload_workspace.name)
+                else:
+                    input_dir = job_root / "input"
+                    input_dir.mkdir()
+                video_path = input_dir / filename
+                if library_cover:
+                    cover_bytes, suffix = await _read_cover(library_cover)
+                    cover_path = f"series-cover.{suffix}"
+                    output_dir.mkdir(exist_ok=True)
+                    (output_dir / cover_path).write_bytes(cover_bytes)
+                with video_path.open("wb") as handle:
+                    while chunk := await video.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > service.max_upload_bytes:
+                            raise HTTPException(
+                                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                detail=f"upload exceeds MAX_UPLOAD_BYTES={service.max_upload_bytes}",
+                            )
+                        handle.write(chunk)
+            finally:
+                await video.close()
+
+            reference = (title, library_episode.strip(), details, cover_path, library_series_id) if (
+                title or library_series_id
+            ) else None
+            status_path = job_root / "status.json"
+            record = {
+                "job_id": job_id,
+                "status": "queued",
+                "filename": filename,
+                "size_bytes": size,
+                "kind": "reference" if reference else "query",
+                "created_at": now_iso(),
+                "updated_at": now_iso(),
+            }
+            atomic_write_json(status_path, record)
+            if storage is not None:
+                storage.save_job(record)
+            background_tasks.add_task(
+                _run_job, video_path, output_dir, status_path, job_id, library, reference,
+                ocr_region, separate_bgm, ocr_light_text, upload_workspace=upload_workspace,
+            )
+        except BaseException:
+            if upload_workspace is not None:
+                upload_workspace.cleanup()
             shutil.rmtree(job_root, ignore_errors=True)
             raise
-        finally:
-            await video.close()
-
-        reference = (title, library_episode.strip(), details, cover_path, library_series_id) if (
-            title or library_series_id
-        ) else None
-        status_path = job_root / "status.json"
-        record = {
-            "job_id": job_id,
-            "status": "queued",
-            "filename": filename,
-            "size_bytes": size,
-            "kind": "reference" if reference else "query",
-            "created_at": now_iso(),
-            "updated_at": now_iso(),
-        }
-        atomic_write_json(status_path, record)
-        if storage is not None:
-            storage.save_job(record)
-        background_tasks.add_task(
-            _run_job, video_path, output_dir, status_path, job_id, library, reference,
-            ocr_region, separate_bgm, ocr_light_text,
-        )
         return {
             "job_id": job_id,
             "status": "queued",
@@ -367,7 +385,10 @@ def create_app():
 
     def _source_video(root: Path) -> Path:
         if storage is not None:
-            materialized = storage.materialize_job(root)
+            try:
+                materialized = storage.materialize_job(root)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="原视频不可用") from exc
             if materialized is not None:
                 return materialized
         path = root / "input" / _completed_manifest(root)["source"]["filename"]
@@ -402,6 +423,12 @@ def create_app():
         asset = storage.asset(root.name) if storage is not None else None
         if asset is None:
             return FileResponse(_source_video(root))
+        try:
+            local = storage.local_asset_path(asset)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="原视频不可用") from exc
+        if local is not None:
+            return FileResponse(local, media_type=mimetypes.guess_type(asset["filename"])[0])
         params = storage.object_parameters(asset)
         if request.method == "HEAD":
             media = storage.s3.head_object(**params)

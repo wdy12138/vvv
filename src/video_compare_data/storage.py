@@ -10,6 +10,8 @@ from pathlib import Path
 from .utils import sha256_file
 
 
+LOCAL_MEDIA_BUCKET = "@local"
+
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS video_series (
         id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -123,6 +125,8 @@ class RemoteStorage:
         self.mysql = pymysql
         self.database = database
         self.bucket = bucket
+        local_dir = os.getenv("LOCAL_MEDIA_DIR")
+        self.local_media_dir = Path(local_dir).resolve() if local_dir else None
         self.s3 = boto3.client(
             "s3", endpoint_url=os.getenv("S3_ENDPOINT_URL"),
             region_name=os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
@@ -162,10 +166,11 @@ class RemoteStorage:
             return existing["id"]
 
         key = f"videos/{public_id}/{digest}{path.suffix.lower()}"
+        size = path.stat().st_size
         with path.open("rb") as handle:
             try:
                 result = self.s3.put_object(
-                    Bucket=self.bucket, Key=key, Body=handle, ContentLength=path.stat().st_size,
+                    Bucket=self.bucket, Key=key, Body=handle, ContentLength=size,
                     ContentType=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
                     Metadata={"sha256": digest}, IfNoneMatch="*",
                 )
@@ -175,6 +180,20 @@ class RemoteStorage:
                 result = self.s3.head_object(Bucket=self.bucket, Key=key)
                 if result["Metadata"].get("sha256") != digest:
                     raise ValueError("对象存储的文件版本与抽取记录不一致") from exc
+        return self._record_asset(public_id, path, manifest, self.bucket, key, result.get("VersionId"), size)
+
+    def register_local_asset(self, public_id: str, path: Path, manifest: dict):
+        path = path.resolve(strict=True)
+        if self.local_media_dir is None or not path.is_relative_to(self.local_media_dir):
+            raise ValueError("原片必须位于 LOCAL_MEDIA_DIR 中")
+        stat = path.stat()
+        if not path.is_file() or stat.st_size != manifest["source"]["size_bytes"]:
+            raise ValueError("原片大小与抽取记录不一致")
+        key = path.relative_to(self.local_media_dir).as_posix()
+        return self._record_asset(public_id, path, manifest, LOCAL_MEDIA_BUCKET, key, str(stat.st_mtime_ns), stat.st_size)
+
+    def _record_asset(self, public_id, path, manifest, bucket, key, version, size):
+        digest = manifest["source"]["sha256"]
         media = manifest["media"]
         video = media["video_streams"][0]
         with closing(self.connect()) as db, db:
@@ -183,8 +202,8 @@ class RemoteStorage:
                     sha256, filename, playback_path, size_bytes, duration_ms, width, height, video_codec, audio_tracks, media_info)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON DUPLICATE KEY UPDATE id = id
-                """, (public_id, key, result.get("VersionId"), self.bucket, digest, path.name,
-                      f"/v1/media/{public_id}", path.stat().st_size, round(1000 * media["duration_s"]), video.get("width"),
+                """, (public_id, key, version, bucket, digest, path.name,
+                      f"/v1/media/{public_id}", size, round(1000 * media["duration_s"]), video.get("width"),
                       video.get("height"), video.get("codec_name"), json.dumps(media["audio_streams"]),
                       json.dumps(media)))
             row = db.execute("SELECT id, sha256 FROM media_assets WHERE public_id = ?", (public_id,)).fetchone()
@@ -202,7 +221,22 @@ class RemoteStorage:
             parameters["VersionId"] = asset["object_version"]
         return parameters
 
+    def local_asset_path(self, asset) -> Path | None:
+        if asset["bucket"] != LOCAL_MEDIA_BUCKET:
+            return None
+        root = self.local_media_dir
+        if root is not None:
+            path = (root / asset["object_key"]).resolve()
+            if path.is_relative_to(root) and path.is_file():
+                stat = path.stat()
+                if stat.st_size == asset["size_bytes"] and str(stat.st_mtime_ns) == asset["object_version"]:
+                    return path
+        raise FileNotFoundError("原片不可用或文件已变更")
+
     def materialize(self, asset, directory: Path):
+        local = self.local_asset_path(asset)
+        if local is not None:
+            return local
         directory.mkdir(parents=True, exist_ok=True)
         result = directory / Path(asset["filename"]).name
         if not result.is_file():

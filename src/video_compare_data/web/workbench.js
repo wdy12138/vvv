@@ -8,12 +8,14 @@ const libraryDialog = el("library-dialog");
 const evidenceDialog = el("evidence-dialog");
 const viewLinks = document.querySelectorAll("a[data-view]");
 const players = [el("query-video"), el("reference-video")];
+const pairToggle = el("pause");
 let selected = null;
 let activeId = null;
 let queryVersion = 0;
 let queryUploading = false;
 let lookupReport = null;
 let paired = false;
+let pairPlayAttempt = 0;
 let mediaRanges = [];
 
 for (const options of document.querySelectorAll(".media-options")) {
@@ -385,26 +387,47 @@ el("compare-again").onclick = async () => {
 
 document.querySelectorAll("[data-close]").forEach((control) => { control.onclick = () => control.closest("dialog").close(); });
 
-el("replay").onclick = async () => {
+function pairIsPlaying() {
+  return players.some((player) => !player.paused && !player.ended);
+}
+
+function updatePairToggle() {
+  pairToggle.textContent = pairIsPlaying() ? "暂停两侧" : "播放两侧";
+}
+
+async function playPair(restart = false) {
+  if (mediaRanges.length !== players.length) return;
+  const attempt = ++pairPlayAttempt;
+  const atEnd = players.some((player, index) => player.ended || player.currentTime >= mediaRanges[index].end - .04);
+  const offset = restart || atEnd ? 0 : Math.max(0, players[0].currentTime - mediaRanges[0].start);
   paired = true;
   for (const [index, player] of players.entries()) {
-    player.currentTime = mediaRanges[index]?.start || 0;
-    player.playbackRate = mediaRanges[index]?.rate || 1;
+    const {start, end, rate} = mediaRanges[index];
+    const target = Math.min(end, start + offset * rate);
+    if (restart || atEnd || Math.abs(player.currentTime - target) > .04) player.currentTime = target;
+    player.playbackRate = rate;
   }
-  const started = await Promise.allSettled(players.map((player) => player.play()));
-  if (started.some((result) => result.status === "rejected") && evidenceDialog.open) {
-    paired = false;
+  const pending = players.map((player) => player.play());
+  updatePairToggle();
+  const started = await Promise.allSettled(pending);
+  if (attempt !== pairPlayAttempt || !evidenceDialog.open) return;
+  if (started.some((result) => result.status === "rejected")) {
+    pausePair();
     message(el("play-status"), "片段仍在准备，请稍后重试。");
   } else {
     message(el("play-status"), "");
   }
-};
-function pausePair() {
-  paired = false;
-  players.forEach((player) => player.pause());
 }
 
-el("pause").onclick = pausePair;
+function pausePair() {
+  pairPlayAttempt++;
+  paired = false;
+  players.forEach((player) => player.pause());
+  updatePairToggle();
+}
+
+el("replay").onclick = () => playPair(true);
+pairToggle.onclick = () => pairIsPlaying() ? pausePair() : playPair();
 for (const [index, player] of players.entries()) {
   player.onloadedmetadata = () => {
     const range = mediaRanges[index];
@@ -431,10 +454,13 @@ for (const [index, player] of players.entries()) {
       if (Math.abs(target - players[1].currentTime) > .4) players[1].currentTime = target;
     }
   };
+  player.onplay = updatePairToggle;
   player.onpause = () => {
     const range = mediaRanges[index];
     if (paired && range && player.currentTime >= range.end - .1) pausePair();
+    else updatePairToggle();
   };
+  player.onended = updatePairToggle;
   player.onerror = () => {
     if (!evidenceDialog.open || !player.hasAttribute("src")) return;
     const range = mediaRanges[index];
@@ -449,9 +475,9 @@ for (const [index, player] of players.entries()) {
   };
 }
 evidenceDialog.addEventListener("close", () => {
-  paired = false;
+  pausePair();
   mediaRanges = [];
-  for (const player of players) { player.pause(); player.removeAttribute("src"); player.load(); }
+  for (const player of players) { player.removeAttribute("src"); player.load(); }
 });
 
 function viewURL(view) {
@@ -464,7 +490,6 @@ function renderView() {
   const activeView = location.hash === "#library" ? "library" : "workbench";
   el("workbench").hidden = activeView !== "workbench";
   el("library-view").hidden = activeView !== "library";
-  el("workspace-name").textContent = activeView === "library" ? "短剧库" : "查重工作台";
   for (const link of viewLinks) {
     const view = link.dataset.view;
     link.href = viewURL(view);

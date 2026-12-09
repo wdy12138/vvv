@@ -4,41 +4,37 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>视频查重工作台</title>
-  <link rel="stylesheet" href="/console-assets/workbench.css?v=5">
-  <link rel="stylesheet" href="/console-assets/library.css?v=6">
-  <link rel="stylesheet" href="/console-assets/shell.css?v=5">
-  <script src="/console-assets/workbench.js?v=12" defer></script>
+  <link rel="stylesheet" href="/console-assets/shell.css?v=6">
+  <link rel="stylesheet" href="/console-assets/workbench.css?v=6">
+  <link rel="stylesheet" href="/console-assets/library.css?v=7">
+  <script src="/console-assets/workbench.js?v=14" defer></script>
   <script src="/console-assets/library.js?v=6" defer></script>
 </head>
 <body class="studio">
-  <aside class="sidebar" aria-label="工作台导航">
-    <a class="studio-brand" href="/"><span class="studio-icon icon-movie" aria-hidden="true"></span><span>视频查重</span></a>
+  <header class="studio-header"><div class="wrap studio-header-inner">
+    <a class="studio-brand" href="/"><span class="brand-mark"><span class="studio-icon icon-movie" aria-hidden="true"></span></span>视频查重</a>
     <nav class="studio-nav" aria-label="主导航">
       <a data-view="workbench" href="/" aria-current="page"><span class="studio-icon icon-scan" aria-hidden="true"></span>查重工作台</a>
       <a data-view="library" href="#library"><span class="studio-icon icon-library" aria-hidden="true"></span>短剧库</a>
-      <a href="/docs"><span class="studio-icon icon-code" aria-hidden="true"></span>API 文档</a>
     </nav>
-  </aside>
-  <header class="studio-top"><div class="wrap studio-top-inner">
-    <div class="studio-path"><span>视频查重</span><span class="studio-icon icon-chevron" aria-hidden="true"></span><strong id="workspace-name">查重工作台</strong></div>
     <span id="health" class="health" role="status">正在连接</span>
   </div></header>
   <main class="wrap">
   <div id="workbench">
     <section class="intro">
       <h1>视频查重工作台</h1>
-      <p>将上传视频的画面和对白与参考库比对，定位值得复核的相似片段。</p>
+      <p>比对视频的画面与对白，定位需要复核的相似片段。</p>
     </section>
     <div class="overview">
       <section class="panel upload-panel" aria-labelledby="upload-title">
-        <header class="panel-head"><div><h2 id="upload-title">上传视频</h2><p>支持 MP4、MOV、MKV 等常见格式</p></div></header>
+        <header class="panel-head"><h2 id="upload-title">上传待检视频</h2></header>
         <form id="query-form">
           <div id="drop-zone" class="drop">
-            <div><span class="studio-icon icon-upload drop-icon" aria-hidden="true"></span><strong id="file-name">拖放待检视频</strong><p id="file-size">也可以从设备中选择一个文件</p></div>
+            <div><span class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span><strong id="file-name">拖放待检视频</strong><p id="file-size">支持 MP4、MOV、MKV 等常见格式</p></div>
             <button class="button" type="button" id="pick">选择视频</button>
             <input id="query-file" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
           </div>
-          <div class="media-options">
+          <div class="media-options" role="group" aria-label="识别选项">
             <label><input name="ocr_region" type="checkbox" value="0.08,0.68,0.84,0.25">只识别底部字幕</label>
             <label><input name="ocr_light_text" type="checkbox" value="true">突出浅色字幕</label>
             <label><input name="separate_bgm" type="checkbox" value="true">手动分离背景音乐</label>
@@ -56,7 +52,7 @@
         </details>
       </section>
       <section class="panel scope-panel" aria-labelledby="scope-title">
-        <header class="panel-head"><div><h2 id="scope-title">当前检索范围</h2><p id="scope-summary">正在读取短剧库</p></div><a class="button small" data-view="library" href="#library">查看短剧库</a></header>
+        <header class="panel-head"><div><h2 id="scope-title">检索范围</h2><p id="scope-summary">正在读取短剧库</p></div><a class="button small" data-view="library" href="#library">查看短剧库</a></header>
         <div class="scope-count"><strong id="scope-total">—</strong><span>个参考视频</span></div>
         <div class="scope-bars">
           <div><div><span>画面指纹</span><span id="visual-count">—</span></div><progress id="visual-progress" value="0" max="1" aria-label="画面指纹覆盖"></progress></div>
@@ -83,20 +79,22 @@
     <section id="library-view" class="library" aria-labelledby="library-title" hidden>
       <div id="catalog-browse">
         <div class="catalog-toolbar">
+          <div id="catalog-intro"><h1 id="library-title">短剧库</h1><p>搜索库内作品与分集，查看资料、播放或下载视频。</p></div>
           <nav aria-label="短剧库位置"><a id="catalog-home" href="#library">短剧库</a><span id="catalog-crumb" hidden>/ 搜索结果</span></nav>
-          <button class="button" data-manage type="button"><span class="studio-icon icon-plus" aria-hidden="true"></span>入库视频</button>
+          <button class="button primary" data-manage type="button"><span class="studio-icon icon-plus" aria-hidden="true"></span>入库视频</button>
         </div>
         <header id="catalog-search" class="catalog-search">
-          <div id="catalog-intro"><div class="catalog-emblem"><span class="studio-icon icon-movie" aria-hidden="true"></span></div><h1 id="library-title">短剧库</h1><p>搜索库内作品与分集，查看资料、播放或下载视频。</p></div>
-          <form id="catalog-search-form" role="search">
-            <label class="sr" for="catalog-query">搜索短剧</label>
-            <span class="studio-icon icon-search" aria-hidden="true"></span>
-            <input id="catalog-query" type="text" placeholder="搜索剧名、剧情简介或演员，多个关键词用空格分隔" maxlength="200">
-            <button id="catalog-clear" class="button icon-button search-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden><span class="studio-icon icon-close" aria-hidden="true"></span></button>
-            <button class="button primary" type="submit">搜索</button>
-          </form>
-          <div id="catalog-suggestions" class="catalog-suggestions"></div>
-          <p id="catalog-history-status" class="sr" role="status"></p>
+          <div class="catalog-search-fields">
+            <form id="catalog-search-form" role="search">
+              <label class="sr" for="catalog-query">搜索短剧</label>
+              <span class="studio-icon icon-search" aria-hidden="true"></span>
+              <input id="catalog-query" type="text" placeholder="搜索剧名、简介或演员" maxlength="200">
+              <button id="catalog-clear" class="button icon-button search-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden><span class="studio-icon icon-close" aria-hidden="true"></span></button>
+              <button class="button primary" type="submit">搜索</button>
+            </form>
+            <div id="catalog-suggestions" class="catalog-suggestions"></div>
+            <p id="catalog-history-status" class="sr" role="status"></p>
+          </div>
           <dl id="catalog-stats" class="catalog-stats">
             <div><dt>已收录短剧</dt><dd id="catalog-total">—</dd></div>
             <div><dt>昨日新增收录</dt><dd id="catalog-yesterday">—</dd></div>
@@ -182,7 +180,7 @@
       </div>
       <div class="player-actions" id="pair-actions">
         <button class="button primary" id="replay" type="button">从头对照播放</button>
-        <button class="button" id="pause" type="button">暂停两侧</button>
+        <button class="button" id="pause" type="button">播放两侧</button>
         <span id="play-status" aria-live="polite"></span>
       </div>
       <section class="evidence" id="evidence-section">

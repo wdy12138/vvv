@@ -70,7 +70,8 @@ class OCRService:
                 languages,
                 "--psm",
                 "6",
-                "tsv",
+                "-c",
+                "tessedit_create_tsv=1",
             ],
             timeout_s=self.config.command_timeout_s,
             check=False,
@@ -78,7 +79,9 @@ class OCRService:
         if completed.returncode != 0:
             return {"text": "", "confidence": None, "lines": [], "error": completed.stderr.strip()[-500:]}
 
-        reader = csv.DictReader(io.StringIO(completed.stdout), delimiter="\t")
+        reader = csv.DictReader(io.StringIO(completed.stdout), delimiter="\t", quoting=csv.QUOTE_NONE)
+        if not reader.fieldnames or not {"page_num", "text", "conf"}.issubset(reader.fieldnames):
+            return {"text": "", "confidence": None, "lines": [], "error": "Tesseract 未返回 TSV"}
         return self._parse_tesseract_rows(reader)
 
     def _parse_tesseract_rows(self, reader) -> dict:
@@ -133,14 +136,19 @@ class OCRService:
             manifest = Path(directory) / "frames.txt"
             manifest.write_text("".join(f"{path.resolve()}\n" for path in paths), encoding="utf-8")
             completed = run_command(
-                [command, str(manifest), "stdout", "-l", languages, "--psm", "6", "tsv"],
+                [command, str(manifest), "stdout", "-l", languages, "--psm", "6", "-c", "tessedit_create_tsv=1"],
                 timeout_s=self.config.command_timeout_s, check=False,
             )
         if completed.returncode:
             return [self._recognize_frame(command, path, languages) for path in paths]
+        reader = csv.DictReader(io.StringIO(completed.stdout), delimiter="\t", quoting=csv.QUOTE_NONE)
+        if not reader.fieldnames or not {"page_num", "text", "conf"}.issubset(reader.fieldnames):
+            return [self._recognize_frame(command, path, languages) for path in paths]
         pages = defaultdict(list)
-        for row in csv.DictReader(io.StringIO(completed.stdout), delimiter="\t", quoting=csv.QUOTE_NONE):
+        for row in reader:
             pages[row["page_num"]].append(row)
+        if len(pages) != len(paths) or any(str(i) not in pages for i in range(1, len(paths) + 1)):
+            return [self._recognize_frame(command, path, languages) for path in paths]
         return [self._parse_tesseract_rows(pages[str(i)]) for i in range(1, len(paths) + 1)]
 
     def _subtitle_frames(self, frame_paths: list[Path], interval_s: float) -> tuple[list[int], list[str]]:
@@ -303,9 +311,8 @@ class OCRService:
             if not languages:
                 warnings.append("OCR skipped because Tesseract has no installed language data")
                 return [], [], {"backend": "tesseract", "status": "language_data_missing"}, warnings
-            recognized = (self._recognize_tesseract_batch(command, paths, languages) if self.config.ocr_region
-                          else [self._recognize_frame(command, path, languages) for path in paths])
-            metadata = {"backend": "tesseract", "status": "completed", "languages": languages}
+            recognized = self._recognize_tesseract_batch(command, paths, languages)
+            metadata = {"backend": "tesseract", "status": "completed", "languages": languages, "output_format": "tsv"}
 
         by_frame = dict(zip(selected, recognized))
         frame_results = [

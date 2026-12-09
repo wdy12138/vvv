@@ -211,15 +211,15 @@ class TextIndex:
                 recovered.extend(parse_subtitle_file(path, "embedded_subtitle", int(stream)))
         return timeline + recovered
 
-    def replace(self, episode_id: str, timeline: list[dict], *, semantic: bool = True) -> bool:
+    def replace(self, episode_id: str, timeline: list[dict], *, semantic: bool = True, force: bool = False) -> bool:
         use_vectors = self.vector_index is not None and semantic
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             saved = db.execute("SELECT version FROM indexed_dialogue WHERE episode_id = ?", (episode_id,)).fetchone()
             previous = saved["version"] if saved else None
-            if self.is_current(previous, semantic):
+            if not force and self.is_current(previous, semantic):
                 return True
-            if use_vectors and previous == self.legacy_version:
+            if not force and use_vectors and previous == self.legacy_version:
                 try:
                     if self._migrate_legacy(db, episode_id):
                         self._set_version(db, episode_id, self.version)

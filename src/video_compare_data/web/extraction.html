@@ -4,21 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>原始抽取数据 · 视频查重</title>
-  <link rel="stylesheet" href="/console-assets/console.css">
-  <link rel="stylesheet" href="/console-assets/shell.css?v=1">
+  <link rel="stylesheet" href="/console-assets/shell.css?v=6">
+  <link rel="stylesheet" href="/console-assets/console.css?v=1">
   <script src="/console-assets/console.js?v=2" defer></script>
 </head>
 <body class="studio">
-  <aside class="sidebar" aria-label="工作台导航">
-    <a class="studio-brand" href="/"><span class="studio-icon icon-movie" aria-hidden="true"></span><span>视频查重</span></a>
+  <header class="studio-header"><div class="wrap studio-header-inner">
+    <a class="studio-brand" href="/"><span class="brand-mark"><span class="studio-icon icon-movie" aria-hidden="true"></span></span>视频查重</a>
     <nav class="studio-nav" aria-label="主导航">
       <a id="comparison-home" href="/"><span class="studio-icon icon-scan" aria-hidden="true"></span>查重工作台</a>
       <a href="/#library"><span class="studio-icon icon-library" aria-hidden="true"></span>短剧库</a>
-      <a href="/docs"><span class="studio-icon icon-code" aria-hidden="true"></span>API 文档</a>
     </nav>
-  </aside>
-  <header class="studio-top"><div class="wrap studio-top-inner">
-    <div class="studio-path"><span>视频查重</span><span class="studio-icon icon-chevron" aria-hidden="true"></span><strong>原始抽取数据</strong></div>
     <span class="badge health" id="service-health" role="status">连接服务中</span>
   </div></header>
   <main class="wrap">
@@ -28,10 +24,10 @@
     </div>
     <div class="workspace">
       <section class="card task-card" aria-labelledby="upload-heading">
-        <h2 id="upload-heading">新建检测</h2>
+        <h2 id="upload-heading">上传视频</h2>
         <form id="upload-form">
           <div id="drop-zone" class="drop-zone">
-            <span class="studio-icon icon-upload drop-icon" aria-hidden="true"></span>
+            <span class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span>
             <strong id="file-name">将视频拖到这里</strong>
             <p id="file-detail">支持 MP4、MOV、MKV 等常见视频格式</p>
             <button id="pick-file" class="button" type="button">选择视频</button>
