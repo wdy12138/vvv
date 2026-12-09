@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>视频查重工作台</title>
+  <link rel="stylesheet" href="/console-assets/workbench.css?v=5">
+  <link rel="stylesheet" href="/console-assets/library.css?v=6">
+  <link rel="stylesheet" href="/console-assets/shell.css?v=5">
+  <script src="/console-assets/workbench.js?v=12" defer></script>
+  <script src="/console-assets/library.js?v=6" defer></script>
+</head>
+<body class="studio">
+  <aside class="sidebar" aria-label="工作台导航">
+    <a class="studio-brand" href="/"><span class="studio-icon icon-movie" aria-hidden="true"></span><span>视频查重</span></a>
+    <nav class="studio-nav" aria-label="主导航">
+      <a data-view="workbench" href="/" aria-current="page"><span class="studio-icon icon-scan" aria-hidden="true"></span>查重工作台</a>
+      <a data-view="library" href="#library"><span class="studio-icon icon-library" aria-hidden="true"></span>短剧库</a>
+      <a href="/docs"><span class="studio-icon icon-code" aria-hidden="true"></span>API 文档</a>
+    </nav>
+  </aside>
+  <header class="studio-top"><div class="wrap studio-top-inner">
+    <div class="studio-path"><span>视频查重</span><span class="studio-icon icon-chevron" aria-hidden="true"></span><strong id="workspace-name">查重工作台</strong></div>
+    <span id="health" class="health" role="status">正在连接</span>
+  </div></header>
+  <main class="wrap">
+  <div id="workbench">
+    <section class="intro">
+      <h1>视频查重工作台</h1>
+      <p>将上传视频的画面和对白与参考库比对，定位值得复核的相似片段。</p>
+    </section>
+    <div class="overview">
+      <section class="panel upload-panel" aria-labelledby="upload-title">
+        <header class="panel-head"><div><h2 id="upload-title">上传视频</h2><p>支持 MP4、MOV、MKV 等常见格式</p></div></header>
+        <form id="query-form">
+          <div id="drop-zone" class="drop">
+            <div><span class="studio-icon icon-upload drop-icon" aria-hidden="true"></span><strong id="file-name">拖放待检视频</strong><p id="file-size">也可以从设备中选择一个文件</p></div>
+            <button class="button" type="button" id="pick">选择视频</button>
+            <input id="query-file" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
+          </div>
+          <div class="media-options">
+            <label><input name="ocr_region" type="checkbox" value="0.08,0.68,0.84,0.25">只识别底部字幕</label>
+            <label><input name="ocr_light_text" type="checkbox" value="true">突出浅色字幕</label>
+            <label><input name="separate_bgm" type="checkbox" value="true">手动分离背景音乐</label>
+          </div>
+          <div class="upload-footer">
+            <p id="task-state" aria-live="polite">等待提交</p>
+            <button class="button primary" id="run-query" type="submit" disabled>开始查重</button>
+          </div>
+          <progress id="query-progress" max="100" aria-label="视频上传进度" hidden></progress>
+        </form>
+        <p id="query-error" class="error" role="alert" hidden></p>
+        <details class="lookup">
+          <summary>按任务 ID 打开已有结果</summary>
+          <form id="lookup-form"><label class="sr" for="lookup-id">任务 ID</label><input id="lookup-id" type="text" placeholder="输入 32 位任务 ID" maxlength="32" autocomplete="off" required><button class="button" type="submit">打开</button></form>
+        </details>
+      </section>
+      <section class="panel scope-panel" aria-labelledby="scope-title">
+        <header class="panel-head"><div><h2 id="scope-title">当前检索范围</h2><p id="scope-summary">正在读取短剧库</p></div><a class="button small" data-view="library" href="#library">查看短剧库</a></header>
+        <div class="scope-count"><strong id="scope-total">—</strong><span>个参考视频</span></div>
+        <div class="scope-bars">
+          <div><div><span>画面指纹</span><span id="visual-count">—</span></div><progress id="visual-progress" value="0" max="1" aria-label="画面指纹覆盖"></progress></div>
+          <div><div><span>字幕与对白</span><span id="text-count">—</span></div><progress id="text-progress" value="0" max="1" aria-label="字幕与对白覆盖"></progress></div>
+        </div>
+      </section>
+    </div>
+
+    <section class="results" aria-labelledby="result-heading">
+      <header class="section-head">
+        <div><h2 id="result-heading">查重结果</h2><p id="result-description" aria-live="polite">提交视频后，疑似重复片段会显示在这里。</p></div>
+        <div class="actions">
+          <a class="button" id="raw-link" hidden>原始抽取数据</a>
+          <button class="button" id="compare-again" type="button" hidden>重新检索</button>
+          <a class="button" id="export" download hidden>导出证据</a>
+        </div>
+      </header>
+      <div class="panel empty" id="result-empty">等待视频查重</div>
+      <div id="hits" class="hits"></div>
+    </section>
+
+  </div>
+
+    <section id="library-view" class="library" aria-labelledby="library-title" hidden>
+      <div id="catalog-browse">
+        <div class="catalog-toolbar">
+          <nav aria-label="短剧库位置"><a id="catalog-home" href="#library">短剧库</a><span id="catalog-crumb" hidden>/ 搜索结果</span></nav>
+          <button class="button" data-manage type="button"><span class="studio-icon icon-plus" aria-hidden="true"></span>入库视频</button>
+        </div>
+        <header id="catalog-search" class="catalog-search">
+          <div id="catalog-intro"><div class="catalog-emblem"><span class="studio-icon icon-movie" aria-hidden="true"></span></div><h1 id="library-title">短剧库</h1><p>搜索库内作品与分集，查看资料、播放或下载视频。</p></div>
+          <form id="catalog-search-form" role="search">
+            <label class="sr" for="catalog-query">搜索短剧</label>
+            <span class="studio-icon icon-search" aria-hidden="true"></span>
+            <input id="catalog-query" type="text" placeholder="搜索剧名、剧情简介或演员，多个关键词用空格分隔" maxlength="200">
+            <button id="catalog-clear" class="button icon-button search-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden><span class="studio-icon icon-close" aria-hidden="true"></span></button>
+            <button class="button primary" type="submit">搜索</button>
+          </form>
+          <div id="catalog-suggestions" class="catalog-suggestions"></div>
+          <p id="catalog-history-status" class="sr" role="status"></p>
+          <dl id="catalog-stats" class="catalog-stats">
+            <div><dt>已收录短剧</dt><dd id="catalog-total">—</dd></div>
+            <div><dt>昨日新增收录</dt><dd id="catalog-yesterday">—</dd></div>
+          </dl>
+        </header>
+        <section id="catalog-results" aria-labelledby="catalog-heading">
+          <header class="section-head"><h2 id="catalog-heading">库内短剧</h2><p id="catalog-count" aria-live="polite"></p></header>
+          <div id="catalog-state" class="panel empty" role="status">正在加载短剧</div>
+          <div class="catalog-grid" id="library-grid"></div>
+          <nav id="catalog-pagination" class="catalog-pagination" aria-label="短剧搜索分页" hidden></nav>
+        </section>
+      </div>
+      <div id="catalog-detail" hidden></div>
+    </section>
+  </main>
+
+  <dialog id="library-dialog" aria-labelledby="manage-title">
+    <header class="dialog-head"><div><h2 id="manage-title">视频入库</h2><p>填写剧名新建短剧，或选择库内作品添加分集。</p></div><button data-close class="button icon-button" type="button" aria-label="关闭" title="关闭"><span class="studio-icon icon-close" aria-hidden="true"></span></button></header>
+    <div class="dialog-body">
+      <form id="library-form" class="library-form">
+        <div class="file-label series-picker">
+          <div id="ingest-search">
+            <label for="ingest-query">搜索已有短剧</label>
+            <div class="series-picker-controls">
+              <input id="ingest-query" type="search" maxlength="200" placeholder="输入剧名或演员">
+              <button id="ingest-search-button" class="button" type="button">搜索</button>
+            </div>
+            <p id="ingest-search-status" role="status"></p>
+            <div id="ingest-results" class="series-picker-results"></div>
+          </div>
+          <div id="ingest-selection" class="series-picker-controls" hidden>
+            <p id="ingest-selected-title" role="status"></p>
+            <button id="ingest-clear" class="button small" type="button">更换作品</button>
+          </div>
+        </div>
+        <label>剧名<input name="library_title" maxlength="150" placeholder="填写剧名" required></label>
+        <label>上传的是哪一集<input name="library_episode" maxlength="50" placeholder="如 第 2 集"></label>
+        <div class="upload-field" data-file-picker>
+          <span>参考视频</span>
+          <div class="file-control"><button class="button small" type="button">选择视频</button><span data-file-name aria-live="polite"></span></div>
+          <input name="video" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
+        </div>
+        <div class="media-options">
+          <label><input name="ocr_region" type="checkbox" value="0.08,0.68,0.84,0.25">只识别底部字幕</label>
+          <label><input name="ocr_light_text" type="checkbox" value="true">突出浅色字幕</label>
+          <label title="未勾选时自动判断配乐和对白是否重叠"><input name="separate_bgm" type="checkbox" value="true">强制分离背景音乐</label>
+        </div>
+        <div class="upload-field" data-file-picker>
+          <span>作品封面</span>
+          <div class="file-control"><div id="ingest-cover" class="ingest-cover" hidden></div><button class="button small" type="button">选择封面</button><span data-file-name aria-live="polite"></span></div>
+          <input name="library_cover" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+        </div>
+        <div id="ingest-fields" class="file-label"></div>
+        <div id="ingest-dates" class="file-label" hidden></div>
+        <footer class="library-submit"><p id="library-status" aria-live="polite"></p><button class="button primary" type="submit">提取并入库</button></footer>
+      </form>
+      <div id="library-list" class="library-list"></div>
+    </div>
+  </dialog>
+
+  <dialog id="catalog-edit-dialog" aria-labelledby="catalog-edit-title">
+    <header class="dialog-head"><h2 id="catalog-edit-title">编辑作品资料</h2><button data-close class="button icon-button" type="button" aria-label="关闭" title="关闭"><span class="studio-icon icon-close" aria-hidden="true"></span></button></header>
+    <form id="catalog-edit-form" class="dialog-body">
+      <div class="catalog-field-grid edit-identity">
+        <label>剧名<input name="title" maxlength="150" required></label>
+        <div class="upload-field" data-file-picker>
+          <span>作品封面</span>
+          <div class="file-control"><button class="button small" type="button">更换封面</button><span data-file-name aria-live="polite"></span></div>
+          <input name="library_cover" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+        </div>
+      </div>
+      <div id="edit-fields"></div>
+      <footer class="library-submit"><p id="catalog-edit-status" aria-live="polite"></p><button class="button primary" type="submit">保存资料</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="evidence-dialog" class="evidence-dialog" aria-labelledby="evidence-title">
+    <header class="dialog-head"><div><h2 id="evidence-title">片段对照</h2><p id="evidence-subtitle"></p></div><button data-close class="button icon-button" type="button" aria-label="关闭" title="关闭"><span class="studio-icon icon-close" aria-hidden="true"></span></button></header>
+    <div class="dialog-body">
+      <div class="video-pair">
+        <section id="query-preview"><h3>上传片段</h3><p id="query-range"></p><video id="query-video" controls playsinline preload="metadata"></video></section>
+        <section><h3 id="reference-label">库内片段</h3><p id="reference-range"></p><video id="reference-video" controls playsinline preload="metadata" muted></video></section>
+      </div>
+      <div class="player-actions" id="pair-actions">
+        <button class="button primary" id="replay" type="button">从头对照播放</button>
+        <button class="button" id="pause" type="button">暂停两侧</button>
+        <span id="play-status" aria-live="polite"></span>
+      </div>
+      <section class="evidence" id="evidence-section">
+        <h3>命中依据</h3>
+        <div id="evidence-notes"></div>
+      </section>
+    </div>
+  </dialog>
+</body>
+</html>

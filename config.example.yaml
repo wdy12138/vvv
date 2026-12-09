@@ -1,0 +1,29 @@
+# Copy to config.yaml and fill in only the services you want to enable.
+# A null value leaves the corresponding environment variable in effect.
+mysql:
+  dsn: null
+  host: null
+  port: null
+  database: null
+  user: null
+  password: null
+milvus:
+  uri: null
+  database: null
+  token: null
+  collection_prefix: null
+text_search:
+  lexical_mode: null
+ocr:
+  backend: null
+  base_url: null
+  model: null
+  api_key: null
+  region: null
+  scan_interval_s: null
+  light_text: null
+asr:
+  separate_bgm: null
+  auto_bgm: null
+  bgm_model_dir: null
+  separation_model: null

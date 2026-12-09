@@ -1,0 +1,43 @@
+services:
+  video-data:
+    build:
+      args:
+        VIDEO_DATA_EXTRAS: api,milvus,sscd
+    environment:
+      MILVUS_URI: http://milvus:19530
+      SSCD_MODEL: /data/models/sscd_disc_mixup.torchscript.pt
+    depends_on:
+      milvus:
+        condition: service_healthy
+  milvus:
+    image: milvusdb/milvus:v2.6.27
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/embedEtcd.yaml
+      COMMON_STORAGETYPE: local
+      DEPLOY_MODE: STANDALONE
+    configs:
+      - source: milvus_embed_etcd
+        target: /milvus/configs/embedEtcd.yaml
+    volumes:
+      - milvus_data:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9091/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+configs:
+  milvus_embed_etcd:
+    content: |
+      listen-client-urls: http://0.0.0.0:2379
+      advertise-client-urls: http://0.0.0.0:2379
+      quota-backend-bytes: 4294967296
+      auto-compaction-mode: revision
+      auto-compaction-retention: '1000'
+
+volumes:
+  milvus_data:

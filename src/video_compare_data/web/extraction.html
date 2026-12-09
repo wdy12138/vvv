@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>原始抽取数据 · 视频查重</title>
+  <link rel="stylesheet" href="/console-assets/console.css">
+  <link rel="stylesheet" href="/console-assets/shell.css?v=1">
+  <script src="/console-assets/console.js?v=2" defer></script>
+</head>
+<body class="studio">
+  <aside class="sidebar" aria-label="工作台导航">
+    <a class="studio-brand" href="/"><span class="studio-icon icon-movie" aria-hidden="true"></span><span>视频查重</span></a>
+    <nav class="studio-nav" aria-label="主导航">
+      <a id="comparison-home" href="/"><span class="studio-icon icon-scan" aria-hidden="true"></span>查重工作台</a>
+      <a href="/#library"><span class="studio-icon icon-library" aria-hidden="true"></span>短剧库</a>
+      <a href="/docs"><span class="studio-icon icon-code" aria-hidden="true"></span>API 文档</a>
+    </nav>
+  </aside>
+  <header class="studio-top"><div class="wrap studio-top-inner">
+    <div class="studio-path"><span>视频查重</span><span class="studio-icon icon-chevron" aria-hidden="true"></span><strong>原始抽取数据</strong></div>
+    <span class="badge health" id="service-health" role="status">连接服务中</span>
+  </div></header>
+  <main class="wrap">
+    <div class="intro">
+      <h1>原始抽取数据</h1>
+      <p>从视频提取画面、字幕和语音识别数据，供后续比对使用。</p>
+    </div>
+    <div class="workspace">
+      <section class="card task-card" aria-labelledby="upload-heading">
+        <h2 id="upload-heading">新建检测</h2>
+        <form id="upload-form">
+          <div id="drop-zone" class="drop-zone">
+            <span class="studio-icon icon-upload drop-icon" aria-hidden="true"></span>
+            <strong id="file-name">将视频拖到这里</strong>
+            <p id="file-detail">支持 MP4、MOV、MKV 等常见视频格式</p>
+            <button id="pick-file" class="button" type="button">选择视频</button>
+            <input id="video-file" type="file" accept="video/*,.mkv,.avi,.ts,.m4v,.wmv,.flv,.mpg,.mpeg,.mxf,.ogv" hidden>
+          </div>
+          <div class="upload-actions">
+            <progress id="upload-progress" max="100" aria-label="上传进度" hidden></progress>
+            <button id="upload-button" class="button primary" type="submit" disabled>开始检测</button>
+          </div>
+        </form>
+        <p id="notice" class="notice" role="alert" hidden></p>
+      </section>
+      <aside class="card task-card" aria-labelledby="task-heading">
+        <div class="row">
+          <h2 id="task-heading">任务状态</h2>
+          <span id="job-state" class="badge" aria-live="polite">等待提交</span>
+        </div>
+        <p class="task-detail" id="task-detail">上传视频后，这里会显示检测进度。</p>
+        <dl class="job-meta" id="job-meta" hidden>
+          <dt>任务 ID</dt><dd id="job-id" class="mono"></dd>
+        </dl>
+        <form id="lookup-form" class="lookup">
+          <label for="lookup-id">打开已有任务</label>
+          <div class="lookup-controls">
+            <input id="lookup-id" type="text" spellcheck="false" autocomplete="off" placeholder="输入任务 ID" required pattern="[0-9a-fA-F]{32}">
+            <button class="button" type="submit">查询</button>
+          </div>
+        </form>
+      </aside>
+    </div>
+    <section class="card results" aria-labelledby="results-heading">
+      <div class="row results-heading">
+        <div>
+          <h2 id="results-heading" tabindex="-1">检测结果</h2>
+          <p id="result-file" hidden></p>
+        </div>
+        <a id="manifest-link" class="button" hidden download>下载 JSON</a>
+      </div>
+      <p id="results-empty" class="empty">任务完成后可在这里查看检测结果。</p>
+      <div id="results-content" hidden>
+        <dl class="metrics" id="metrics"></dl>
+        <details id="warnings" class="warnings" hidden>
+          <summary id="warning-title"></summary>
+          <ul id="warning-list"></ul>
+        </details>
+        <div class="table-controls">
+          <div id="result-tabs" class="table-tabs" role="group" aria-label="结果类型">
+            <button type="button" data-view="timeline" aria-pressed="true">文字时间轴</button>
+            <button type="button" data-view="frames" aria-pressed="false">画面帧</button>
+            <button type="button" data-view="windows" aria-pressed="false">文字窗口</button>
+          </div>
+          <label id="source-label" class="source-label">文字来源
+            <select id="source-filter">
+              <option value="">全部</option>
+              <option value="embedded_subtitle">内嵌字幕</option>
+              <option value="asr">语音转写</option>
+              <option value="ocr">画面识字</option>
+            </select>
+          </label>
+        </div>
+        <div id="result-items"></div>
+        <div id="pagination" class="pagination" hidden>
+          <button id="previous-page" type="button" class="button">上一页</button>
+          <span id="page-index" aria-live="polite"></span>
+          <button id="next-page" type="button" class="button">下一页</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

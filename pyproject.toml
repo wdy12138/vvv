@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-compare-data-service"
+version = "0.1.0"
+description = "Extract timestamped ASR, OCR, subtitles, media metadata and visual fingerprints from video."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6,<7"]
+
+[project.optional-dependencies]
+api = [
+  "fastapi>=0.115,<1",
+  "python-multipart>=0.0.20,<1",
+  "uvicorn[standard]>=0.34,<1",
+]
+dev = ["pytest>=8,<10", "httpx>=0.28,<1"]
+milvus = ["pymilvus>=2.6,<2.7"]
+sscd = ["torch>=2.6,<3", "Pillow>=10,<13"]
+storage = ["boto3>=1.35,<2", "PyMySQL[rsa]>=1.1,<2"]
+bge = ["torch>=2.6,<3", "transformers>=4.55,<5", "numpy>=1.26,<3", "opencc-python-reimplemented>=0.1.7,<0.2"]
+media-enhance = ["opencv-python-headless>=4.11,<5", "sherpa-onnx>=1.12.40,<3"]
+
+[project.scripts]
+video-data = "video_compare_data.cli:main"
+video-data-api = "video_compare_data.api:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+video_compare_data = ["web/*.html", "web/*.css", "web/*.js", "web/icons/*.svg", "web/icons/LICENSE"]
+

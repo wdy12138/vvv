@@ -1,0 +1,248 @@
+# 视频比对数据基础服务
+
+这个项目把视频拆成可用于比对的基础数据，并与预先入库的参考视频查重。抽取口径参考飞书文章《小说/视频在视频库比对查重》的视频查重章节。
+
+- FFmpeg/FFprobe：媒体元数据、16 kHz 单声道音频、每秒 1 帧画面、每 3 秒 OCR 帧。
+- 画面：抽帧后记录精确 MD5、64 位 dHash 和水平镜像 dHash，JPEG 可临时使用或按配置保留。启用 Milvus 后可以用 Meta SSCD 生成并索引 512 维复制检测向量。
+- 文字：优先读取内嵌字幕；没有字幕时调用本地 Whisper；Tesseract OCR 独立补充画面文字。所有结果保留双侧对齐所需的起止时间。
+- 检索窗口：按 30 秒窗口、17 秒步长汇总字幕/ASR/OCR，输出规范化文字和字符 SimHash。
+- 可追溯性：输出文件 SHA-256、模型/工具配置、覆盖率、警告、耗时和相对产物路径，支持按文件版本与模型版本做增量重建。
+
+工作台可使用 MySQL、S3 兼容对象存储和 Milvus。也可以单机使用 SQLite 和本地媒体。配置 Milvus 后，画面候选由二进制 dHash 和浮点 SSCD 索引返回，Python 根据匹配帧的时间戳确认片段。完全相同的文件使用 SHA-256 判定。文字可通过 SQLite FTS5 或 MySQL ngram 做字面检索，也可以通过本地 BGE 模型与 Milvus 做语义检索。
+
+## 视频字幕和对白检索
+
+- 优先索引带起止时间的内嵌字幕和 ASR 对白，两者都没有可用文本时使用画面 OCR。通过 OpenCC 统一简繁用于搜索，证据展示原文。
+- SQLite FTS5 使用字符三元组找字面接近的片段，并存放原文与起止时间。本地 `BAAI/bge-small-zh-v1.5` 把每段对白编码为 512 维 FP32 向量。Milvus 在独立的 BGE 集合中使用 HNSW 和余弦相似度召回对白，再按片段键关联 SQLite 中的原文与时间。匹配的对白按双方的时间顺序和时间偏移分组，弱语义单句不会独立成为片段命中。
+- 安装 `pip install -e '.[api,bge,milvus]'`，设置官方模型目录 `BGE_MODEL_DIR` 和 Milvus 地址 `MILVUS_URI`。可通过 `TEXT_INDEX_PATH` 指定 SQLite 索引路径，`BGE_MIN_SCORE` 的初始值为 0.73。只配置 `TEXT_INDEX_PATH` 会运行 FTS5。11434 使用 `data/video-dialogue.sqlite3`。
+- 使用与服务相同的配置执行 `video-data index-text` 可回填已有分集。旧 SQLite 向量在 Milvus 确认可读后才清理，迁移可重跑。增量入库更新已启用的索引，查重时会重试缺失的索引。Milvus 暂不可用时仍可进行字面检索。API 报告通过 `text_backend`、`bge_vector_store` 和每对对白的 `retrieval` 标记实际检索方式，并返回两侧各自的起止时间。
+- MySQL 文字索引使用 `FULLTEXT … WITH PARSER ngram`，查询和 FTS5 共用三字符查询词及字面复核规则。设置 `text_search.lexical_mode` 为 `shadow` 时，两套索引均随入库更新，服务使用 FTS5 返回正式结果。使用 `video-data compare-text <任务ID> <任务ID>` 可在同一批已完成的待检任务上比较候选、字面复核命中、最终证据和双方时间。此命令共用同一次 Milvus BGE 检索，不覆盖工作台原有报告。设为 `mysql_ngram` 后，正式查重优先查 MySQL，异常时回退到 FTS5。设为 `fts5` 可停用 MySQL 文字索引。
+
+## 连接配置
+
+初次配置时，在项目根目录执行 `cp config.example.yaml config.yaml`，再编辑 `config.yaml`。`config.yaml` 由 Git 忽略，也可设置 `VIDEO_DATA_CONFIG` 指向其他文件。API 和 CLI 在启动时读取。填写的字段优先，`null` 继续从现有环境变量取值。密码和 Milvus token 建议继续用环境变量提供。S3 仍沿用原来的环境变量。容器启动时从只读挂载的配置文件读取，容器内的连接地址使用对应服务名或可访问地址。
+
+MySQL 也支持单行 DSN，例如 `dsn: "video_app:demo_password@tcp(127.0.0.1:3306)/ai_video?charset=utf8mb4"`，放在 `mysql:` 下。DSN 和分字段同时填写时，分字段的非空值优先。服务启动前需要建好数据库，推荐使用 `utf8mb4` 和 InnoDB。业务表、视图和 ngram 索引由应用初始化。
+
+Milvus 的 `uri` 接受 `http://host:19530` 或 `host:19530`。鉴权可填写 `milvus.token`，也可同时填写 `milvus.user` 和 `milvus.password`。同时填写时以 `token` 为准。
+
+```yaml
+mysql:
+  host: 127.0.0.1
+  port: 13306
+  database: video_compare
+  user: video_app
+  password: null
+milvus:
+  uri: "http://127.0.0.1:19530"
+  database: default
+  token: null
+  collection_prefix: vvv
+text_search:
+  lexical_mode: shadow
+```
+
+### 阿里云百炼 OCR
+
+把以下配置合并到 `config.yaml`，将 Base URL 替换为百炼控制台提供的 OpenAI 兼容地址。
+
+```yaml
+ocr:
+  backend: bailian
+  base_url: "https://WORKSPACE_ID.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+  model: qwen3.5-ocr
+  api_key: "YOUR_DASHSCOPE_API_KEY"
+```
+
+在同一文件的 `ocr.api_key` 填写对应地域和工作空间的 API Key。服务启动时读取，修改后重启服务。填写真实密钥后请限制文件读取权限，并避免将配置提交到版本库。
+
+启用后，服务将每张 OCR 抽帧单独发送到百炼，按原帧时间戳保存返回文字。该接口的文本结果将置信度和文字框留空。API 请求失败时会记录 OCR 状态和警告，ASR 及其他抽取阶段继续执行。默认后端为本地 Tesseract。
+
+### 字幕区域与重配乐对白
+
+工作台与入库表单可对单个视频勾选「只识别底部字幕」和「突出浅色字幕」。待检可手动分离背景音乐，入库支持自动判断或手动强制分离。HTTP 表单分别接受 `ocr_region`、`ocr_light_text` 和 `separate_bgm`。字幕区域使用原画面左上角为原点，按 `x,y,宽,高` 的比例填写。
+
+```yaml
+ocr:
+  region: "0.08,0.68,0.84,0.25"
+  scan_interval_s: 0.5
+  light_text: false
+asr:
+  separate_bgm: false
+  auto_bgm: true
+  bgm_model_dir: "data/models/sherpa-onnx-zipformer-small-audio-tagging-2024-04-15"
+  separation_model: "data/models/UVR-MDX-NET-Inst_HQ_4.onnx"
+```
+
+有字幕区域时先从原尺寸帧裁剪，再缩放。OpenCV 比较相邻字幕区域，对画面相近的帧复用 OCR，并定期重新识别。Tesseract 对选中帧批量识别。`light_text` 用于白色或低饱和浅色字，深色字幕使用原图。
+
+通过 `pip install -e '.[media-enhance]'` 安装 OpenCV 和 sherpa-onnx。入库启用 `asr.auto_bgm` 时，仅在需要 ASR 的视频上对原有 16 kHz 音轨做自动判定。将 [Zipformer small 的 INT8 模型和标签](https://huggingface.co/k2-fsa/sherpa-onnx-zipformer-small-audio-tagging-2024-04-15/tree/main) 放在 `asr.bgm_model_dir`。命中持续的音乐和对白重叠才运行 [Inst_HQ_4 分离模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/source-separation-models)。显式传 `separate_bgm=true` 时强制分离，传 `false` 时直接使用原声。判定或分离失败时回退到已校准的原声。报告分别记录 `bgm_detection_s`、`bgm_separation_s` 和 `asr_s`。
+
+## MySQL、对象存储与回放
+
+- MySQL 以自增主键记录作品、分集、媒体资产、查重任务和命中。现有 API 使用公开任务 ID。每条命中关联两份具体媒体版本，保存双方的毫秒时间范围、评分和证据。
+- 原片写入 S3 兼容对象存储。媒体资产记录桶、不可变对象键、可用的版本 ID、媒体信息和稳定播放路径。流程中的原片暂存用于抽取，抽取和存储成功后会清理暂存文件。抽取清单和抽帧供复核与回填。
+- 双屏弹窗在打开后才加载原视频。播放器按 `#t=开始,结束` 和各媒体的起止时间控制播放。服务用 HTTP Range 转发对象数据。浏览器无法解码原片时，按需用 FFmpeg 生成兼容片段。
+- 使用 `pip install -e '.[api,milvus,sscd,storage]'`。设置 `MYSQL_DATABASE`、`MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_USER`、`MYSQL_PASSWORD`、`S3_MEDIA_BUCKET` 和 S3 凭据。私有 S3 兼容服务另设 `S3_ENDPOINT_URL`。迁移时先等待旧任务完成，再用同样的环境执行 `video-data migrate-storage`。该命令复制原数据并保留旧文件和公开 ID。随后执行 `video-data index-visual` 回填参考画面。
+
+本机 11434 部署使用 MySQL 8.4、RustFS 1.0.7 和 Milvus 2.6.27，三个存储服务都仅通过回环地址访问。服务启动脚本在 `data/run/start-video-data.sh`，本机凭据保存在权限受限的 `data/run/storage.env`。
+
+## Milvus 和 SSCD
+
+下载官方 `sscd_disc_mixup` TorchScript 权重到本地。Docker 模式把 Milvus 数据写入独立卷，参考库继续使用 `./data`。
+
+```bash
+mkdir -p data/models
+curl --fail --location \
+  https://dl.fbaipublicfiles.com/sscd-copy-detection/sscd_disc_mixup.torchscript.pt \
+  --output data/models/sscd_disc_mixup.torchscript.pt
+docker compose -f compose.yaml -f compose.visual.yaml up --build -d
+docker compose -f compose.yaml -f compose.visual.yaml exec video-data video-data index-visual
+```
+
+也可连接已有的 Milvus Standalone 或 Distributed 服务，用以下命令启动本地 API。仅启用 dHash 时可省略 `SSCD_MODEL` 和 `sscd` 安装项。Milvus Lite 缺少二进制向量支持。
+
+```bash
+python -m pip install -e '.[api,milvus,sscd]'
+export MILVUS_URI=http://127.0.0.1:19530
+export SSCD_MODEL="$PWD/data/models/sscd_disc_mixup.torchscript.pt"
+video-data index-visual
+video-data-api
+```
+
+- dHash 索引存参考侧原始指纹。查询侧用原始和镜像指纹检索同一个集合。SSCD 使用 `FLOAT_VECTOR` 保存模型输出的 512 维 FP32 向量，按余弦相似度检索。启用 MySQL 时，帧记录包含自增媒体资产 ID 和毫秒时间戳。SSCD 的模型文件哈希参与集合命名。查询侧检查原始方向和三个直角旋转。
+- 默认二进制索引为 `BIN_IVF_FLAT`，浮点索引为 HNSW。 `MILVUS_DHASH_INDEX=BIN_FLAT` 可用于精确二进制搜索，需使用新的 `MILVUS_COLLECTION_PREFIX`。 `MILVUS_TOP_K` 默认 40， `SSCD_MIN_SCORE` 默认 0.75。近似检索和 Top K 都可能丢失候选，阈值应根据实际视频验证。
+- 新分集在 SQLite 提交后写入 Milvus。索引失败时保留分集，并在后续查询时重试。已有分集可以提前用 `video-data index-visual` 回填，缺少历史帧图时会从原视频重新抽帧。使用 `--rebuild` 可重写已有索引记录；如果更换一套短剧库，给它分配独立的 `MILVUS_COLLECTION_PREFIX`。外部 Milvus 可通过 `MILVUS_TOKEN` 和 `MILVUS_DB` 配置连接。
+- 未配置 Milvus 时使用原有本地比对。Milvus 或模型暂不可用时，查重回退到本地 dHash 和文字比对，并在报告中标记。配置 Milvus 时，命中的画面支持 0.5～2.5 倍固定变速的时间拟合及对齐预览。速度持续变化的镜头和重度裁剪仍可能漏检。
+
+## 快速开始
+
+系统要求：Python 3.10+、FFmpeg/FFprobe。ASR 需要本地 `whisper` 命令；OCR 需要 `tesseract` 和对应语言包。
+
+安装项目后可运行命令行核心：
+
+```bash
+python3 -m pip install -e .
+python3 -m video_compare_data analyze input.mp4 \
+  --output data/demo
+```
+
+如果只想先验证 FFmpeg 数据链路，不运行模型：
+
+```bash
+python3 -m video_compare_data analyze input.mp4 \
+  --output data/demo \
+  --asr-backend none \
+  --ocr-backend none
+```
+
+安装成命令并启动 HTTP 服务：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[api]'
+video-data-api
+```
+
+打开 [视频查重工作台](http://127.0.0.1:8000/) 后，在「短剧库」中入库视频。作品资料包括剧名、演员、简介、封面、完结状态、当前集数。入库表单另有「上传的是哪一集」，用于标记实际视频。同一剧名的分集归为一部作品。当前集数留空时显示已入库的分集数量。短剧库支持剧名、简介、演员的多关键词联合搜索，作品详情支持分集播放和打包下载。视频处理完成后，可以通过工作台上传待检样片。部署在 11434 端口时，从同一局域网使用 `http://服务主机的IP:11434/`。原始抽取页在 `/extraction`，Swagger 接口文档在 `/docs`。
+
+提交任务：
+
+```bash
+curl -F 'video=@input.mp4' http://127.0.0.1:8000/v1/jobs
+curl http://127.0.0.1:8000/v1/jobs/<job_id>
+curl http://127.0.0.1:8000/v1/jobs/<job_id>/manifest
+```
+
+HTTP 上传会先落盘，再以后台任务处理，避免把长视频整体读入内存。默认任务目录为 `data/jobs`，默认单文件上限为 2 GiB。
+
+## 本机依赖
+
+macOS 示例：
+
+```bash
+brew install ffmpeg tesseract tesseract-lang openai-whisper
+```
+
+Whisper 第一次使用某个模型时可能下载模型权重。默认模型是 `base`，可以用 `ASR_MODEL=small` 或命令行 `--asr-model small` 调整。默认中文 OCR 语言为 `chi_sim+eng`；若缺少 `chi_sim`，程序会记录警告并回退到已安装语言，而不会伪造中文识别结果。
+
+Docker 的精简镜像包含 FFmpeg 和中英文 Tesseract，但默认关闭 ASR，以免镜像自动携带数 GB 的 PyTorch/模型权重。需要容器内 ASR 时，在镜像中安装 `openai-whisper` 并将 `ASR_BACKEND=whisper`，或把 `ASRService` 替换为已有的 SenseVoice 服务适配器。
+
+## 配置
+
+所有核心参数都可通过环境变量设置：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---:|---|
+| `VISUAL_FPS` | `1` | 画面检索抽帧频率 |
+| `OCR_INTERVAL_S` | `3` | OCR 抽帧间隔 |
+| `TEXT_WINDOW_S` | `30` | 文字窗口长度 |
+| `TEXT_STRIDE_S` | `17` | 文字窗口步长 |
+| `ASR_BACKEND` | `whisper` | `whisper`、`whisper.cpp` 或 `none` |
+| `ASR_POLICY` | `if_no_subtitle` | `always`、`if_no_subtitle`、`never` |
+| `ASR_MODEL` | `base` | Python Whisper 模型 |
+| `ASR_LANGUAGE` | `zh` | Whisper 语言，`auto` 表示自动检测 |
+| `WHISPER_CPP_COMMAND` | `whisper-cli` | whisper.cpp 命令或可执行文件路径 |
+| `WHISPER_CPP_MODEL` | — | whisper.cpp 后端使用的本地 GGML 模型文件 |
+| `OCR_BACKEND` | `tesseract` | `tesseract`、`bailian` 或 `none` |
+| `OCR_LANGUAGES` | `chi_sim+eng` | Tesseract 语言组合 |
+| `KEEP_FRAMES` | `true` | 是否保留 JPEG 抽帧。11434 设置为 `false`，由 FFmpeg 和 OCR 临时使用帧图，原文、指纹和时间戳保留。SSCD 在需要时从原片临时补抽帧。 |
+| `JOBS_DIR` | `data/jobs` | HTTP 任务根目录 |
+| `REFERENCE_DB` | `data/reference-library.sqlite3` | 本地参考库，默认与任务根目录同一父目录 |
+| `MAX_UPLOAD_BYTES` | `2147483648` | HTTP 上传大小上限 |
+
+## 输出结构
+
+```text
+output/
+├── manifest.json
+├── audio/mono_16k.wav
+├── asr/mono_16k.json
+├── subtitles/subtitle_stream_*.vtt
+└── frames/
+    ├── visual/visual_*.jpg
+    └── ocr/ocr_*.jpg
+```
+
+`manifest.json` 主要字段：
+
+- `media`：容器、时长、码率、视频/音频/字幕流、帧率、分辨率、旋转信息。
+- `visual.frames[]`：采样时间、JPEG 路径、MD5、原画 dHash、镜像 dHash。
+- `subtitles.segments[]`、`asr.segments[]`、`ocr.segments[]`：统一的起止时间和文字；ASR 可包含词级时间。
+- `text_timeline[]`：按时间排序后的三路文字证据。
+- `text_windows.windows[]`：30/17 秒检索窗口、规范化文字、字符 SimHash 和来源段 ID。
+- `coverage`：画面/OCR 采样覆盖率与各文字通道的时间覆盖率。
+- `warnings`：模型缺失、语言包回退、字幕转换失败、采样不足等可审核警告。
+- `comparison_contract`：下游 SSCD、文本检索和时间对齐直接使用的字段。
+
+时间戳以秒表示。固定网格抽帧的时间为 `frame_index / sampling_fps`；正式的双侧边界精排仍应在候选区间做密采样，并用 SSCD 锚点或词/字级对齐细化。
+
+## API
+
+- `GET /healthz`：检查 FFmpeg、Whisper、Tesseract 可用性。
+- `POST /v1/jobs`：上传 `video` 并返回任务 ID。指定 `library_title` 时按剧名入库。指定 `library_series_id` 时直接添加到已有作品，可通过 `library_title`、`library_metadata`、`library_cover` 同步修改资料。两种方式的 `library_episode` 均可选。
+- `GET /v1/jobs/{job_id}`：查询 `queued/running/completed/failed`。
+- `GET /v1/jobs/{job_id}/manifest`：读取完成后的数据清单。
+- `GET /v1/jobs/{job_id}/artifacts/{path}`：下载输出目录内的单个产物。
+- `GET /v1/library`：读取库内清单和画面、文字特征覆盖。
+- `GET /v1/series?q=…&page=…`：检索短剧，每页 30 部。
+- `GET /v1/series/{series_id}`：读取作品与分集。作品的 `created_at` 是首次入库时间，`updated_at` 是最近一次新增分集或编辑资料的时间。
+- `PUT /v1/series/{series_id}`：通过 multipart 保存剧名、作品资料与可选的新封面。`PATCH` 支持 JSON 更新文字资料。
+- `GET /v1/library/{video_id}/media`：播放已入库分集，支持 Range 请求。
+- `GET /v1/media/{job_id}`：按不可变媒体资产读取原片，支持 HTTP Range 和 HEAD。
+- `GET /v1/series/{series_id}/download?episodes=…`：下载同一作品的分集，多个 ID 用逗号分隔。
+- `GET /v1/jobs/{job_id}/comparison`：读取本次查重证据。使用 `POST` 可对已完成的查询重新检索。
+- `GET /v1/jobs/{job_id}/matches/{index}/{side}.mp4`：获取一侧的 25 fps 等长对照片段。
+
+当前后台任务由单进程 FastAPI 承载，适合基础验证。生产环境应把 `_run_job` 接到已有队列，并为解码、ASR、OCR、SSCD 和预览转码设置独立资源池、并发配额、重试和幂等键。
+
+## 验证
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+python3 -m compileall -q src tests
+```
+
+集成测试会用 FFmpeg 生成 2 秒合成视频，真实执行探测、音频抽取、画面抽帧和 dHash 生成，不需要 ASR/OCR 模型。
+
