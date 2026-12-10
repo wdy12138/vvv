@@ -23,6 +23,7 @@ from video_compare_data.utils import normalize_text, simhash64
 
 
 class BailianOCRTest(unittest.TestCase):
+    @patch("video_compare_data.config.OCR_RELEASED", True)
     def test_yaml_config_and_timestamped_text(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -83,6 +84,48 @@ class BailianOCRTest(unittest.TestCase):
 
 
 class SubtitleRegionOCRTest(unittest.TestCase):
+    def test_vision_keeps_frame_indices_after_partial_failure_and_applies_crop_threshold(self):
+        paths = [Path(f"frame-{i}.jpg") for i in range(3)]
+        raw_frames = [
+            {"lines": []},
+            None,
+            {"lines": [{"text": " 台词 ", "confidence": 30.5, "bbox": [0, 0, 30, 12]}]},
+        ]
+        service = OCRService(AnalysisConfig(ocr_backend="vision", ocr_region="0,0.6,1,0.3"))
+        with (
+            patch.object(service, "_subtitle_frames", return_value=([0, 1, 2], [])),
+            patch("video_compare_data.ocr_service.recognize_with_vision",
+                  return_value=(raw_frames, {"status": "partial"}, ["frame failed"])) as adapter,
+        ):
+            frames, segments, metadata, warnings = service.recognize(paths, 3.0)
+        adapter.assert_called_once_with(paths, "zh-Hans+en-US", 8, service.config.command_timeout_s)
+        self.assertEqual([(frame["frame_index"], frame["text"]) for frame in frames], [(0, ""), (2, "台词")])
+        self.assertEqual(segments[0]["start_s"], 6.0)
+        self.assertEqual(metadata["recognition_frame_count"], 2)
+        self.assertEqual(warnings, ["frame failed"])
+
+    def test_auto_crop_ignores_static_watermark_and_falls_back_for_moving_subtitles(self):
+        service = OCRService(AnalysisConfig(ocr_region="auto"))
+        paths = [Path(f"frame-{i}.jpg") for i in range(6)]
+        for moving in (False, True):
+            with self.subTest(moving=moving):
+                results = []
+                for index in range(len(paths)):
+                    top = 170 if moving and index >= 3 else 810
+                    results.append({"lines": [
+                        {"bbox": [5, 20, 150, 60], "text": "静态水印"},
+                        {"bbox": [150, top, 420, top + 35], "text": f"这是一条变化的字幕{index}"},
+                    ]})
+                with patch.object(service, "_recognize_vision", return_value=(results, {}, [])):
+                    region, reason = service.locate_subtitles(paths, 640, 1000)
+                if moving:
+                    self.assertIsNone(region)
+                    self.assertIn("multiple", reason)
+                else:
+                    self.assertIsNone(reason)
+                    self.assertLess(region[1], 0.81)
+                    self.assertGreater(region[1] + region[3], 0.845)
+
     def test_reused_frames_keep_original_timestamps(self):
         config = AnalysisConfig(ocr_backend="bailian", ocr_region="0.08,0.68,0.84,0.25")
         service = OCRService(config)
@@ -157,6 +200,28 @@ class BackgroundMusicTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg is required")
 class PipelineIntegrationTest(unittest.TestCase):
+    def test_cli_keeps_recognizers_closed_with_legacy_options(self):
+        from video_compare_data.cli import main
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config_path = root / "config.yaml"
+            config_path.write_text("ocr:\n  backend: bailian\nasr:\n  auto_bgm: true\n")
+            with (
+                patch.dict(os.environ, {"VIDEO_DATA_CONFIG": str(config_path), "ASR_BACKEND": "whisper",
+                                        "ASR_POLICY": "always", "OCR_VISION_WORKERS": "obsolete"}),
+                patch("video_compare_data.cli.VideoAnalysisPipeline") as pipeline,
+                patch("builtins.print"),
+            ):
+                pipeline.return_value.analyze.return_value = {"warnings": [], "job_id": "job"}
+                self.assertEqual(main(["analyze", "input.mp4", "-o", str(root / "output"), "--ocr-backend", "vision",
+                                       "--ocr-region", "auto", "--asr-backend", "whisper.cpp", "--separate-bgm"]), 0)
+                config = pipeline.call_args.args[0]
+                self.assertEqual((config.ocr_backend, config.asr_backend, config.asr_policy), ("none", "none", "never"))
+                self.assertIsNone(config.ocr_region)
+                self.assertFalse(config.asr_separate_bgm)
+                self.assertFalse(config.asr_auto_bgm)
+
     def test_asr_and_ocr_can_run_at_the_same_time(self):
         asr_started = Event()
         ocr_started = Event()
@@ -171,7 +236,7 @@ class PipelineIntegrationTest(unittest.TestCase):
             self.assertTrue(asr_started.wait(5))
             return [], [], {"status": "completed"}, []
 
-        config = AnalysisConfig(asr_backend="whisper.cpp", asr_policy="always", ocr_backend="tesseract")
+        config = AnalysisConfig(asr_backend="whisper.cpp", asr_policy="always", ocr_backend="vision")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "source.mp4"
@@ -264,7 +329,7 @@ class PipelineIntegrationTest(unittest.TestCase):
                 cue = {"source": "ocr", "text": "仓库北门第三块砖下面藏着一把钥匙", "start_s": 0, "end_s": 2}
                 return [{"path": paths[0], "timestamp_s": 0}], [cue], {"status": "completed"}, []
 
-            discard = replace(config, keep_frames=False, ocr_backend="tesseract")
+            discard = replace(config, keep_frames=False, ocr_backend="vision")
             with patch.object(OCRService, "recognize", side_effect=recognize):
                 cleaned = VideoAnalysisPipeline(discard).analyze(video, root / "discarded")
             self.assertFalse((root / "discarded" / "frames").exists())

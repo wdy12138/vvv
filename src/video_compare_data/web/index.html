@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>视频查重工作台</title>
   <link rel="stylesheet" href="/console-assets/shell.css?v=6">
-  <link rel="stylesheet" href="/console-assets/workbench.css?v=6">
+  <link rel="stylesheet" href="/console-assets/workbench.css?v=8">
   <link rel="stylesheet" href="/console-assets/library.css?v=7">
-  <script src="/console-assets/workbench.js?v=15" defer></script>
+  <script src="/console-assets/workbench.js?v=18" defer></script>
   <script src="/console-assets/library.js?v=6" defer></script>
 </head>
 <body class="studio">
@@ -30,14 +30,23 @@
         <header class="panel-head"><h2 id="upload-title">上传待检视频</h2></header>
         <form id="query-form">
           <div id="drop-zone" class="drop">
-            <div><span class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span><strong id="file-name">拖放待检视频</strong><p id="file-size">支持 MP4、MOV、MKV 等常见格式</p></div>
+            <span id="upload-mark" class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span>
+            <video id="local-cover" class="drop-cover" preload="auto" muted playsinline aria-label="待检视频首帧" hidden></video>
+            <img id="job-cover" class="drop-cover" alt="待检视频首帧" hidden>
+            <div class="drop-file"><strong id="file-name">拖放待检视频</strong><p id="file-size">支持 MP4、MOV、MKV 等常见格式</p></div>
             <button class="button" type="button" id="pick">选择视频</button>
             <input id="query-file" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
           </div>
-          <div class="media-options" role="group" aria-label="识别选项">
-            <label><input name="ocr_region" type="checkbox" value="0.08,0.68,0.84,0.25">只识别底部字幕</label>
-            <label><input name="ocr_light_text" type="checkbox" value="true">突出浅色字幕</label>
-            <label><input name="separate_bgm" type="checkbox" value="true">手动分离背景音乐</label>
+          <div class="media-options" role="group" aria-label="识别选项" hidden>
+            <label hidden>OCR 范围
+              <select name="ocr_region" disabled>
+                <option value="">按服务配置</option>
+                <option value="auto">自动定位字幕</option>
+                <option value="0.08,0.68,0.84,0.25">只识别底部字幕</option>
+              </select>
+            </label>
+            <label hidden><input name="ocr_light_text" type="checkbox" value="true" disabled>突出浅色字幕</label>
+            <label hidden><input name="separate_bgm" type="checkbox" value="true" disabled>手动分离背景音乐</label>
           </div>
           <div class="upload-footer">
             <p id="task-state" aria-live="polite">等待提交</p>
@@ -70,6 +79,10 @@
           <a class="button" id="export" download hidden>导出证据</a>
         </div>
       </header>
+      <section class="panel result-timings" id="result-timings" aria-labelledby="timings-title" hidden>
+        <h3 id="timings-title">处理耗时</h3>
+        <dl id="timing-values"></dl>
+      </section>
       <div class="panel empty" id="result-empty">等待视频查重</div>
       <div id="hits" class="hits"></div>
     </section>
@@ -137,10 +150,16 @@
           <div class="file-control"><button class="button small" type="button">选择视频</button><span data-file-name aria-live="polite"></span></div>
           <input name="video" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
         </div>
-        <div class="media-options">
-          <label><input name="ocr_region" type="checkbox" value="0.08,0.68,0.84,0.25">只识别底部字幕</label>
-          <label><input name="ocr_light_text" type="checkbox" value="true">突出浅色字幕</label>
-          <label title="未勾选时自动判断配乐和对白是否重叠"><input name="separate_bgm" type="checkbox" value="true">强制分离背景音乐</label>
+        <div class="media-options" role="group" aria-label="识别选项" hidden>
+          <label hidden>OCR 范围
+            <select name="ocr_region" disabled>
+              <option value="">按服务配置</option>
+              <option value="auto">自动定位字幕</option>
+              <option value="0.08,0.68,0.84,0.25">只识别底部字幕</option>
+            </select>
+          </label>
+          <label hidden><input name="ocr_light_text" type="checkbox" value="true" disabled>突出浅色字幕</label>
+          <label hidden title="未勾选时自动判断配乐和对白是否重叠"><input name="separate_bgm" type="checkbox" value="true" disabled>强制分离背景音乐</label>
         </div>
         <div class="upload-field" data-file-picker>
           <span>作品封面</span>

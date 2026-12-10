@@ -72,12 +72,15 @@ class MySQLDialogueIndex:
         return count
 
     @staticmethod
-    def candidates(db, tokens, job_id):
+    def candidates(db, tokens, job_id, *, lexical_version=None):
         # Each quoted term is a three-character phrase even when the server indexes bigrams.
         expression = " ".join(f'"{token}"' for token in tokens)
         return [row["segment_key"] for row in db.execute("""
             SELECT segment_key, MATCH(normalized) AGAINST (? IN BOOLEAN MODE) AS relevance
-            FROM dialogue_ngram_segment
-            WHERE MATCH(normalized) AGAINST (? IN BOOLEAN MODE) AND episode_id != ?
+            FROM dialogue_ngram_segment s
+            JOIN dialogue_ngram_episode i ON i.episode_id = s.episode_id
+            WHERE MATCH(normalized) AGAINST (? IN BOOLEAN MODE) AND s.episode_id != ?
+                AND (? IS NULL OR i.version = ? OR i.version LIKE ?)
             ORDER BY relevance DESC, segment_key LIMIT 48
-            """, (expression, expression, job_id))]
+            """, (expression, expression, job_id, lexical_version, lexical_version,
+                   lexical_version + ":%" if lexical_version is not None else None))]

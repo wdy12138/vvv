@@ -4,16 +4,20 @@ const el = (id) => document.getElementById(id);
 const validId = /^[0-9a-f]{32}$/;
 const kindLabels = { identical: "文件重复", visual: "画面相似", mirror: "镜像画面", sscd: "画面特征相似", text: "对白或字幕相似" };
 const queryFile = el("query-file");
+const localCover = el("local-cover");
+const jobCover = el("job-cover");
 const libraryDialog = el("library-dialog");
 const evidenceDialog = el("evidence-dialog");
 const viewLinks = document.querySelectorAll("a[data-view]");
 const players = [el("query-video"), el("reference-video")];
 const pairToggle = el("pause");
 let selected = null;
+let selectedJobId = null;
 let activeId = null;
 let queryVersion = 0;
 let queryUploading = false;
 let lookupReport = null;
+let processingSeconds = null;
 let paired = false;
 let pairPlayAttempt = 0;
 let mediaRanges = [];
@@ -22,10 +26,10 @@ for (const options of document.querySelectorAll(".media-options")) {
   const region = options.querySelector('[name="ocr_region"]');
   const light = options.querySelector('[name="ocr_light_text"]');
   light.addEventListener("change", () => {
-    if (light.checked) region.checked = true;
+    if (light.checked && !region.value) region.value = "0.08,0.68,0.84,0.25";
   });
   region.addEventListener("change", () => {
-    if (!region.checked) light.checked = false;
+    if (!region.value) light.checked = false;
   });
 }
 
@@ -146,8 +150,65 @@ function resultsState(description, empty) {
   el("result-empty").textContent = empty || "";
 }
 
+function elapsedTime(seconds) {
+  if (!Number.isFinite(seconds)) return "未记录";
+  if (seconds === 0) return "< 1 毫秒";
+  if (seconds < 1) return Math.round(seconds * 1000) + " 毫秒";
+  return seconds.toFixed(2) + " 秒";
+}
+
+function moduleElapsedTime(seconds, status) {
+  const elapsed = elapsedTime(seconds);
+  switch (status) {
+    case "disabled":
+    case "disabled_by_policy": return "未启用";
+    case "skipped_embedded_subtitle": return "已有字幕，已跳过";
+    case "no_audio": return "无可用音轨";
+    case "tool_missing": return "识别工具不可用";
+    case "configuration_missing":
+    case "configuration_invalid": return "配置不可用";
+    case "failed": return "失败 · " + elapsed;
+    case "partial": return "部分完成 · " + elapsed;
+    default: return elapsed;
+  }
+}
+
+function renderTimings(timing) {
+  const summary = el("result-timings");
+  const values = el("timing-values");
+  values.replaceChildren();
+  summary.hidden = !timing && !Number.isFinite(processingSeconds);
+  if (summary.hidden) return;
+
+  const extraction = timing?.extraction || {};
+  const rows = [
+    ["首轮总用时", elapsedTime(processingSeconds), "从服务开始处理到保存首轮查重结果"],
+    ["特征抽取", elapsedTime(extraction.total_s), "画面与音频阶段可以并行"],
+    ["ASR 语音识别", moduleElapsedTime(extraction.asr_s, timing?.asr_status)],
+    ["OCR 总用时", moduleElapsedTime(extraction.ocr_s, timing?.ocr_status)],
+    ["画面抽帧", elapsedTime(extraction.visual_extract_s)],
+    ["音频提取", elapsedTime(extraction.audio_extract_s)],
+    [timing?.recheck ? "重新检索" : "库内比对", elapsedTime(timing?.comparison_s)],
+  ];
+  for (const [name, seconds] of [
+    ["OCR 字幕定位", extraction.ocr_region_detect_s],
+    ["OCR 文字识别", extraction.ocr_recognize_s],
+    ["背景音乐检测", extraction.bgm_detection_s],
+    ["背景音乐分离", extraction.bgm_separation_s],
+  ]) {
+    if (Number.isFinite(seconds)) rows.push([name, elapsedTime(seconds)]);
+  }
+  for (const [label, value, description] of rows) {
+    const group = node("div");
+    if (description) group.title = description;
+    group.append(node("dt", label), node("dd", value));
+    values.append(group);
+  }
+}
+
 function renderComparison(report) {
   lookupReport = report;
+  renderTimings(report.timing);
   const summary = report.scope.episodes ? "已检索 " + report.scope.episodes + " 个参考视频" : "本次检索时参考库为空";
   const count = report.hit_count > report.hits.length ? "，展示前 " + report.hits.length + " 条" : "";
   const empty = report.status === "empty_library" ? "添加参考视频后，可以对本任务重新检索。" : "未发现达到当前阈值的相似片段。";
@@ -181,12 +242,26 @@ function renderComparison(report) {
 
 function clearResults() {
   lookupReport = null;
+  processingSeconds = null;
+  renderTimings();
   el("hits").replaceChildren();
   for (const id of ["raw-link", "export", "compare-again"]) el(id).hidden = true;
 }
 
 async function openJob(id, updateURL = true) {
   const version = ++queryVersion;
+  if (selectedJobId && selectedJobId !== id) {
+    selected = null;
+    selectedJobId = null;
+  }
+  const pendingFile = selected;
+  if (!pendingFile) {
+    resetCover();
+    el("file-name").textContent = "拖放待检视频";
+    el("file-size").textContent = "支持 MP4、MOV、MKV 等常见格式";
+    el("pick").textContent = "选择视频";
+    el("run-query").disabled = true;
+  }
   activeId = id;
   clearResults();
   if (!id) {
@@ -213,6 +288,15 @@ async function openJob(id, updateURL = true) {
       resultsState("该任务已作为参考视频入库。", "可以从参考视频库预览该素材。");
       return;
     }
+    if (selected === pendingFile && (!pendingFile || selectedJobId === id)) {
+      if (!pendingFile && job.filename) {
+        el("file-name").textContent = job.filename;
+        el("file-size").textContent = "";
+        el("pick").textContent = "更换视频";
+      }
+      if (localCover.hidden) jobCover.src = jobURL(id) + "/cover";
+    }
+    processingSeconds = job.processing_s;
     el("compare-again").hidden = false;
     try {
       const report = await request(jobURL(id) + "/comparison");
@@ -314,13 +398,39 @@ function showMatch(hit, index) {
   evidenceDialog.showModal();
 }
 
+function displayCover(cover) {
+  localCover.hidden = cover !== localCover;
+  jobCover.hidden = cover !== jobCover;
+  el("upload-mark").hidden = Boolean(cover);
+}
+
+function resetCover() {
+  displayCover(null);
+  jobCover.removeAttribute("src");
+  if (localCover.hasAttribute("src")) {
+    URL.revokeObjectURL(localCover.src);
+    localCover.removeAttribute("src");
+    localCover.load();
+  }
+}
+
+localCover.onloadeddata = () => {
+  if (localCover.hasAttribute("src") && localCover.videoWidth) displayCover(localCover);
+};
+jobCover.onload = () => {
+  if (jobCover.naturalWidth && localCover.hidden) displayCover(jobCover);
+};
+
 function selectFile(file) {
   if (!file || queryUploading) return;
+  resetCover();
   selected = file.size ? file : null;
+  selectedJobId = null;
   el("file-name").textContent = file.name;
   el("file-size").textContent = selected ? (file.size / (1024 ** 2)).toFixed(2) + " MiB" : "文件为空，请重新选择";
   el("pick").textContent = "更换视频";
   el("run-query").disabled = !selected;
+  if (selected) localCover.src = URL.createObjectURL(selected);
 }
 
 el("pick").onclick = () => queryFile.click();
@@ -346,7 +456,10 @@ el("query-form").onsubmit = async (event) => {
   payload.set("video", selected);
   try {
     const id = await upload(payload, (value) => { el("query-progress").value = value; });
-    if (version === queryVersion) openJob(id);
+    if (version === queryVersion) {
+      selectedJobId = id;
+      openJob(id);
+    }
   } catch (error) {
     if (version === queryVersion) {
       message(el("query-error"), error.message, true);
@@ -356,7 +469,8 @@ el("query-form").onsubmit = async (event) => {
     }
   } finally {
     queryUploading = false;
-    el("run-query").disabled = el("pick").disabled = false;
+    el("run-query").disabled = !selected;
+    el("pick").disabled = false;
     el("query-progress").hidden = true;
   }
 };
@@ -526,6 +640,16 @@ request("/healthz").then((result) => {
   const online = result.status === "ok" && result.tools?.ffmpeg && result.tools?.ffprobe;
   el("health").dataset.state = online ? "online" : "offline";
   el("health").textContent = online ? "服务在线" : "媒体工具异常";
+  const ocrEnabled = ["vision", "bailian"].includes(result.ocr_backend);
+  const asrEnabled = ["whisper", "whisper.cpp"].includes(result.asr_backend) && result.asr_policy !== "never";
+  for (const options of document.querySelectorAll(".media-options")) {
+    options.hidden = !ocrEnabled && !asrEnabled;
+    for (const control of options.querySelectorAll("[name]")) {
+      const enabled = control.name === "separate_bgm" ? asrEnabled : ocrEnabled;
+      control.disabled = !enabled;
+      control.closest("label").hidden = !enabled;
+    }
+  }
 }).catch(() => {
   el("health").dataset.state = "offline";
   el("health").textContent = "服务离线";

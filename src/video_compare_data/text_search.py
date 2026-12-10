@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
+from .config import runtime_text_sources
 from .ffmpeg_service import parse_subtitle_file
 from .text_mysql import MySQLDialogueIndex
 from .text_vectors import MilvusDialogueIndex
@@ -101,7 +102,7 @@ class BGEEncoder:
 class TextIndex:
     def __init__(self, path: Path, encoder: BGEEncoder | None = None, *, jobs_dir: Path | None = None,
                  vector_index: MilvusDialogueIndex | None = None,
-                 min_semantic_score: float = SEMANTIC_THRESHOLD):
+                 min_semantic_score: float = SEMANTIC_THRESHOLD, text_sources: frozenset[str] | None = None):
         if not 0 < min_semantic_score <= 1:
             raise ValueError("BGE_MIN_SCORE 应在 (0, 1] 内")
         if (encoder is None) != (vector_index is None):
@@ -112,7 +113,10 @@ class TextIndex:
         self.mysql_index = None
         self.lexical_backend = "fts5"
         self.jobs_dir = jobs_dir
+        self.text_sources = text_sources
         self.lexical_version = "fts5-trigram-t2s-v1" if _chinese_converter() else "fts5-trigram-v1"
+        if text_sources is not None:
+            self.lexical_version += "-" + "-".join(sorted(text_sources))
         self.legacy_version = f"{self.lexical_version}:{encoder.version}" if encoder else None
         self.min_semantic_score = min_semantic_score
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,10 +157,12 @@ class TextIndex:
         if model and not uri:
             raise ValueError("配置 BGE_MODEL_DIR 时需同时配置 MILVUS_URI")
         encoder = BGEEncoder(Path(model)) if model else None
-        vector_index = MilvusDialogueIndex(uri, encoder.version, encoder.dimensions) if encoder else None
+        text_sources = runtime_text_sources()
+        source_version = ":" + ",".join(sorted(text_sources))
+        vector_index = MilvusDialogueIndex(uri, encoder.version + source_version, encoder.dimensions) if encoder else None
         return cls(Path(path) if path else jobs_dir.parent / "video-dialogue.sqlite3", encoder, jobs_dir=jobs_dir,
                    vector_index=vector_index,
-                   min_semantic_score=float(os.getenv("BGE_MIN_SCORE", str(SEMANTIC_THRESHOLD))))
+                   min_semantic_score=float(os.getenv("BGE_MIN_SCORE", str(SEMANTIC_THRESHOLD))), text_sources=text_sources)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15)
@@ -211,6 +217,11 @@ class TextIndex:
                 recovered.extend(parse_subtitle_file(path, "embedded_subtitle", int(stream)))
         return timeline + recovered
 
+    def _segments(self, timeline: list[dict]) -> list[dict]:
+        if self.text_sources is not None:
+            timeline = [cue for cue in timeline if cue.get("source") in self.text_sources]
+        return dialogue_segments(timeline)
+
     def replace(self, episode_id: str, timeline: list[dict], *, semantic: bool = True, force: bool = False) -> bool:
         use_vectors = self.vector_index is not None and semantic
         with closing(self.connect()) as db, db:
@@ -229,7 +240,7 @@ class TextIndex:
                     logger.exception("BGE 历史向量迁移失败，保留源向量与 FTS5")
                     return False
 
-            segments = dialogue_segments(self.recover_subtitles(episode_id, timeline))
+            segments = self._segments(self.recover_subtitles(episode_id, timeline))
             keys = [_segment_key(episode_id, item) for item in segments]
             version = self.lexical_version
             if use_vectors:
@@ -280,7 +291,7 @@ class TextIndex:
 
     def find(self, timeline: list[dict], job_id: str, *, semantic: bool = True, mysql: bool = False,
              audit: dict | None = None):
-        segments = dialogue_segments(timeline)
+        segments = self._segments(timeline)
         if not segments:
             return {}, "none", []
         warnings = []
@@ -341,18 +352,22 @@ class TextIndex:
                 audit["mysql_pairs"] = shadow_pairs
         return pairs, primary + ("+bge" if vectors else ""), warnings
 
-    @staticmethod
-    def _fts_candidates(db, tokens, job_id: str):
+    def _fts_candidates(self, db, tokens, job_id: str):
         expression = " OR ".join(f'"{token}"' for token in tokens)
+        version_pattern = self.lexical_version + ":%" if self.text_sources is not None else None
         return db.execute("""
             SELECT s.*
             FROM dialogue_fts JOIN dialogue_segment s ON s.id = dialogue_fts.rowid
-            WHERE dialogue_fts MATCH ? AND s.episode_id != ? ORDER BY rank LIMIT 48
-            """, (expression, job_id)).fetchall()
+            WHERE dialogue_fts MATCH ? AND s.episode_id != ? AND (? IS NULL OR EXISTS (
+                SELECT 1 FROM indexed_dialogue i WHERE i.episode_id = s.episode_id
+                    AND (i.version = ? OR i.version LIKE ?)
+            )) ORDER BY rank LIMIT 48
+            """, (expression, job_id, version_pattern, self.lexical_version, version_pattern)).fetchall()
 
     def _mysql_candidates(self, db, cue_tokens, job_id):
         with closing(self.mysql_index.connect()) as mysql:
-            candidate_keys = [self.mysql_index.candidates(mysql, tokens, job_id) for tokens in cue_tokens]
+            version = {"lexical_version": self.lexical_version} if self.text_sources is not None else {}
+            candidate_keys = [self.mysql_index.candidates(mysql, tokens, job_id, **version) for tokens in cue_tokens]
         rows = {}
         for keys in batches(dict.fromkeys(key for group in candidate_keys for key in group), 256):
             placeholders = ",".join("?" for _ in keys)
@@ -361,7 +376,8 @@ class TextIndex:
                 """, (*keys, job_id)))
         if any(key not in rows for group in candidate_keys for key in group):
             raise ValueError("MySQL 字幕候选与 SQLite 时间索引未同步")
-        return [[rows[key] for key in group] for group in candidate_keys]
+        return [[rows[key] for key in group if self.text_sources is None or rows[key]["source"] in self.text_sources]
+                for group in candidate_keys]
 
     @staticmethod
     def _verify_candidates(rows, tokens, normalized, label):

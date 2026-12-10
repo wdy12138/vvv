@@ -2,17 +2,17 @@
 
 这个项目把视频拆成可用于比对的基础数据，并与预先入库的参考视频查重。抽取口径参考飞书文章《小说/视频在视频库比对查重》的视频查重章节。
 
-- FFmpeg/FFprobe：媒体元数据、16 kHz 单声道音频、每秒 1 帧画面、每 3 秒 OCR 帧。
+- FFmpeg/FFprobe：媒体元数据、16 kHz 单声道音频和每秒 1 帧画面。
 - 画面：抽帧后记录精确 MD5、64 位 dHash 和水平镜像 dHash，JPEG 可临时使用或按配置保留。启用 Milvus 后可以用 Meta SSCD 生成并索引 512 维复制检测向量。
-- 文字：优先读取内嵌字幕；没有字幕时调用本地 Whisper；Tesseract OCR 独立补充画面文字。所有结果保留双侧对齐所需的起止时间。
-- 检索窗口：按 30 秒窗口、17 秒步长汇总字幕/ASR/OCR，输出规范化文字和字符 SimHash。
+- 文字：读取内嵌字幕并保留双侧对齐所需的起止时间。
+- 检索窗口：按 30 秒窗口、17 秒步长汇总字幕，输出规范化文字和字符 SimHash。
 - 可追溯性：输出文件 SHA-256、模型/工具配置、覆盖率、警告、耗时和相对产物路径，支持按文件版本与模型版本做增量重建。
 
 工作台可使用 MySQL、S3 兼容对象存储和 Milvus。也可以单机使用 SQLite 和本地媒体。配置 Milvus 后，画面候选由二进制 dHash 和浮点 SSCD 索引返回，Python 根据匹配帧的时间戳确认片段。完全相同的文件使用 SHA-256 判定。文字可通过 SQLite FTS5 或 MySQL ngram 做字面检索，也可以通过本地 BGE 模型与 Milvus 做语义检索。
 
 ## 视频字幕和对白检索
 
-- 优先索引带起止时间的内嵌字幕和 ASR 对白，两者都没有可用文本时使用画面 OCR。通过 OpenCC 统一简繁用于搜索，证据展示原文。
+- 当前版本索引带起止时间的内嵌字幕。通过 OpenCC 统一简繁用于搜索，证据展示原文。
 - SQLite FTS5 使用字符三元组找字面接近的片段，并存放原文与起止时间。本地 `BAAI/bge-small-zh-v1.5` 把每段对白编码为 512 维 FP32 向量。Milvus 在独立的 BGE 集合中使用 HNSW 和余弦相似度召回对白，再按片段键关联 SQLite 中的原文与时间。匹配的对白按双方的时间顺序和时间偏移分组，弱语义单句不会独立成为片段命中。
 - 安装 `pip install -e '.[api,bge,milvus]'`，设置官方模型目录 `BGE_MODEL_DIR` 和 Milvus 地址 `MILVUS_URI`。可通过 `TEXT_INDEX_PATH` 指定 SQLite 索引路径，`BGE_MIN_SCORE` 的初始值为 0.73。只配置 `TEXT_INDEX_PATH` 会运行 FTS5。11434 使用 `data/video-dialogue.sqlite3`。
 - 使用与服务相同的配置执行 `video-data index-text` 可回填已有分集。旧 SQLite 向量在 Milvus 确认可读后才清理，迁移可重跑。增量入库更新已启用的索引，查重时会重试缺失的索引。Milvus 暂不可用时仍可进行字面检索。API 报告通过 `text_backend`、`bge_vector_store` 和每对对白的 `retrieval` 标记实际检索方式，并返回两侧各自的起止时间。
@@ -42,6 +42,10 @@ text_search:
   lexical_mode: shadow
 ```
 
+### OCR 和 ASR 发布开关
+
+当前版本在 API、入库、命令行抽取和重新查重中关闭 OCR 与 ASR。历史识别文本也从当前检索范围排除。恢复其中一项时，在 `src/video_compare_data/config.py` 单独启用 `OCR_RELEASED` 或 `ASR_RELEASED`，再配置相应后端并重启服务。下方设置适用于对应开关开启后的版本。
+
 ### 阿里云百炼 OCR
 
 把以下配置合并到 `config.yaml`，将 Base URL 替换为百炼控制台提供的 OpenAI 兼容地址。
@@ -56,11 +60,13 @@ ocr:
 
 在同一文件的 `ocr.api_key` 填写对应地域和工作空间的 API Key。服务启动时读取，修改后重启服务。填写真实密钥后请限制文件读取权限，并避免将配置提交到版本库。
 
-启用后，服务将每张 OCR 抽帧单独发送到百炼，按原帧时间戳保存返回文字。该接口的文本结果将置信度和文字框留空。API 请求失败时会记录 OCR 状态和警告，ASR 及其他抽取阶段继续执行。默认后端为本地 Tesseract。
+启用后，服务将每张 OCR 抽帧单独发送到百炼，按原帧时间戳保存返回文字。该接口的文本结果将置信度和文字框留空。API 请求失败时会记录 OCR 状态和警告，其他抽取阶段继续执行。macOS 可配置 `vision` 使用本地 Apple Vision。
 
 ### 字幕区域与重配乐对白
 
 工作台与入库表单可对单个视频勾选「只识别底部字幕」和「突出浅色字幕」。待检可手动分离背景音乐，入库支持自动判断或手动强制分离。HTTP 表单分别接受 `ocr_region`、`ocr_light_text` 和 `separate_bgm`。字幕区域使用原画面左上角为原点，按 `x,y,宽,高` 的比例填写。
+
+选择「自动定位字幕」，或传入 `ocr_region=auto`（CLI 为 `--ocr-region auto`），可用本地 Apple Vision 从全片分散的最多 12 张画面抽帧中定位字幕。检测到稳定位置后只识别带边距的字幕带，并沿用普通 OCR 的抽帧间隔。检测不出稳定位置时回退到全帧。`manifest.json` 中的 `timings.ocr_region_detect_s`、`timings.ocr_recognize_s`、`ocr.region`、`ocr.fallback_reason` 和 `ocr.recognition_frame_count` 可用于对比。
 
 ```yaml
 ocr:
@@ -74,7 +80,7 @@ asr:
   separation_model: "data/models/UVR-MDX-NET-Inst_HQ_4.onnx"
 ```
 
-有字幕区域时先从原尺寸帧裁剪，再缩放。OpenCV 比较相邻字幕区域，对画面相近的帧复用 OCR，并定期重新识别。Tesseract 对选中帧批量识别。`light_text` 用于白色或低饱和浅色字，深色字幕使用原图。
+有字幕区域时先从原尺寸帧裁剪，再缩放。OpenCV 比较相邻字幕区域，对画面相近的帧复用 OCR，并定期重新识别。Vision 将选中的帧分批后交给最多 8 个原生进程，按原帧顺序合并结果。API 进程内的任务共享此并发限制。默认裁剪帧置信度阈值为 30%，全帧为 35%。`light_text` 用于白色或低饱和浅色字，深色字幕使用原图。
 
 通过 `pip install -e '.[media-enhance]'` 安装 OpenCV 和 sherpa-onnx。入库启用 `asr.auto_bgm` 时，仅在需要 ASR 的视频上对原有 16 kHz 音轨做自动判定。将 [Zipformer small 的 INT8 模型和标签](https://huggingface.co/k2-fsa/sherpa-onnx-zipformer-small-audio-tagging-2024-04-15/tree/main) 放在 `asr.bgm_model_dir`。命中持续的音乐和对白重叠才运行 [Inst_HQ_4 分离模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/source-separation-models)。显式传 `separate_bgm=true` 时强制分离，传 `false` 时直接使用原声。判定或分离失败时回退到已校准的原声。报告分别记录 `bgm_detection_s`、`bgm_separation_s` 和 `asr_s`。
 
@@ -119,7 +125,7 @@ video-data-api
 
 ## 快速开始
 
-系统要求：Python 3.10+、FFmpeg/FFprobe。ASR 需要本地 `whisper` 命令；OCR 需要 `tesseract` 和对应语言包。
+系统要求为 Python 3.10+、FFmpeg/FFprobe。
 
 安装项目后可运行命令行核心：
 
@@ -127,15 +133,6 @@ video-data-api
 python3 -m pip install -e .
 python3 -m video_compare_data analyze input.mp4 \
   --output data/demo
-```
-
-如果只想先验证 FFmpeg 数据链路，不运行模型：
-
-```bash
-python3 -m video_compare_data analyze input.mp4 \
-  --output data/demo \
-  --asr-backend none \
-  --ocr-backend none
 ```
 
 安装成命令并启动 HTTP 服务：
@@ -164,16 +161,16 @@ HTTP 上传会先落盘，再以后台任务处理，避免把长视频整体读
 macOS 示例：
 
 ```bash
-brew install ffmpeg tesseract tesseract-lang openai-whisper
+brew install ffmpeg
 ```
 
-Whisper 第一次使用某个模型时可能下载模型权重。默认模型是 `base`，可以用 `ASR_MODEL=small` 或命令行 `--asr-model small` 调整。默认中文 OCR 语言为 `chi_sim+eng`；若缺少 `chi_sim`，程序会记录警告并回退到已安装语言，而不会伪造中文识别结果。
+启用 ASR 的版本需要安装相应的 Whisper 后端。启用 Vision OCR 的版本需要系统 Vision 框架和 Swift 工具链。本地 Vision 使用准确模式，默认识别简体中文和英语。首次识别时编译 Swift 辅助程序，后续任务复用用户缓存中的可执行文件。
 
-Docker 的精简镜像包含 FFmpeg 和中英文 Tesseract，但默认关闭 ASR，以免镜像自动携带数 GB 的 PyTorch/模型权重。需要容器内 ASR 时，在镜像中安装 `openai-whisper` 并将 `ASR_BACKEND=whisper`，或把 `ASRService` 替换为已有的 SenseVoice 服务适配器。
+Linux Docker 镜像包含 FFmpeg。
 
 ## 配置
 
-所有核心参数都可通过环境变量设置：
+核心参数可通过环境变量设置。OCR 和 ASR 参数在对应发布开关开启后生效。
 
 | 环境变量 | 默认值 | 说明 |
 |---|---:|---|
@@ -181,14 +178,17 @@ Docker 的精简镜像包含 FFmpeg 和中英文 Tesseract，但默认关闭 ASR
 | `OCR_INTERVAL_S` | `3` | OCR 抽帧间隔 |
 | `TEXT_WINDOW_S` | `30` | 文字窗口长度 |
 | `TEXT_STRIDE_S` | `17` | 文字窗口步长 |
-| `ASR_BACKEND` | `whisper` | `whisper`、`whisper.cpp` 或 `none` |
-| `ASR_POLICY` | `if_no_subtitle` | `always`、`if_no_subtitle`、`never` |
+| `ASR_BACKEND` | `none` | `whisper`、`whisper.cpp` 或 `none` |
+| `ASR_POLICY` | `never` | 开关开启时默认 `if_no_subtitle`，也可设为 `always` 或 `never` |
 | `ASR_MODEL` | `base` | Python Whisper 模型 |
 | `ASR_LANGUAGE` | `zh` | Whisper 语言，`auto` 表示自动检测 |
 | `WHISPER_CPP_COMMAND` | `whisper-cli` | whisper.cpp 命令或可执行文件路径 |
 | `WHISPER_CPP_MODEL` | — | whisper.cpp 后端使用的本地 GGML 模型文件 |
-| `OCR_BACKEND` | `tesseract` | `tesseract`、`bailian` 或 `none` |
-| `OCR_LANGUAGES` | `chi_sim+eng` | Tesseract 语言组合 |
+| `OCR_BACKEND` | `none` | `vision`、`bailian` 或 `none`。旧配置值 `tesseract` 使用相应平台的兼容设置。 |
+| `OCR_LANGUAGES` | `zh-Hans+en-US` | Vision 语言代码，以 `+` 分隔 |
+| `OCR_VISION_WORKERS` | `8` | 每个任务使用的 Vision 进程数上限，可设为 1–8 |
+| `OCR_MIN_CONFIDENCE` | `35` | Vision 全帧置信度阈值，0–100 |
+| `OCR_CROP_MIN_CONFIDENCE` | `30` | Vision 裁剪帧置信度阈值，0–100 |
 | `KEEP_FRAMES` | `true` | 是否保留 JPEG 抽帧。11434 设置为 `false`，由 FFmpeg 和 OCR 临时使用帧图，原文、指纹和时间戳保留。SSCD 在需要时从原片临时补抽帧。 |
 | `JOBS_DIR` | `data/jobs` | HTTP 任务根目录 |
 | `JOBS_SCRATCH_DIR` | 未设置 | 启用 MySQL 和对象存储时的原片上传暂存目录，可指向 RAM 盘。任务状态和分析产物仍写入 `JOBS_DIR`。 |
@@ -224,7 +224,7 @@ output/
 
 ## API
 
-- `GET /healthz`：检查 FFmpeg、Whisper、Tesseract 可用性。
+- `GET /healthz`：检查 FFmpeg、Whisper 和 Vision OCR 可用性，显示 Vision 并发配置。
 - `POST /v1/jobs`：上传 `video` 并返回任务 ID。指定 `library_title` 时按剧名入库。指定 `library_series_id` 时直接添加到已有作品，可通过 `library_title`、`library_metadata`、`library_cover` 同步修改资料。两种方式的 `library_episode` 均可选。
 - `GET /v1/jobs/{job_id}`：查询 `queued/running/completed/failed`。
 - `GET /v1/jobs/{job_id}/manifest`：读取完成后的数据清单。

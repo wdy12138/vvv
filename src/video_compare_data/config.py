@@ -2,12 +2,28 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
 DEFAULT_BGM_MODEL_DIR = "data/models/sherpa-onnx-zipformer-small-audio-tagging-2024-04-15"
+MAX_VISION_OCR_PROCESSES = 8
+DEFAULT_OCR_BACKEND = "vision" if sys.platform == "darwin" else "none"
+OCR_RELEASED = False
+ASR_RELEASED = False
+
+
+def runtime_text_sources() -> frozenset[str]:
+    sources = {"embedded_subtitle"}
+    if OCR_RELEASED:
+        sources.add("ocr")
+    if ASR_RELEASED:
+        sources.add("asr")
+    return frozenset(sources)
+
+
 CONFIG_FIELDS = {
     "mysql": {
         "host": "MYSQL_HOST", "port": "MYSQL_PORT", "database": "MYSQL_DATABASE",
@@ -22,7 +38,7 @@ CONFIG_FIELDS = {
         "backend": "OCR_BACKEND", "base_url": "BAILIAN_OCR_BASE_URL",
         "model": "BAILIAN_OCR_MODEL", "api_key": "DASHSCOPE_API_KEY",
         "region": "OCR_REGION", "scan_interval_s": "OCR_SCAN_INTERVAL_S",
-        "light_text": "OCR_LIGHT_TEXT",
+        "light_text": "OCR_LIGHT_TEXT", "vision_workers": "OCR_VISION_WORKERS",
     },
     "asr": {
         "separate_bgm": "ASR_SEPARATE_BGM", "separation_model": "ASR_SEPARATION_MODEL",
@@ -107,6 +123,8 @@ def load_config():
                     value = str(value).lower()
                 elif (section, key) == ("ocr", "scan_interval_s") and type(value) in (int, float):
                     value = str(value)
+                elif (section, key) == ("ocr", "vision_workers") and type(value) is int:
+                    value = str(value)
                 else:
                     raise ValueError(f"{section}.{key} 配置类型无效")
             if section == "milvus" and key == "uri":
@@ -132,15 +150,16 @@ class AnalysisConfig:
     text_stride_s: float = 17.0
     image_width: int = 640
     jpeg_quality: int = 3
-    asr_backend: str = "whisper"
-    asr_policy: str = "if_no_subtitle"
+    asr_backend: str = "none"
+    asr_policy: str = "never"
     asr_model: str = "base"
     asr_language: str = "zh"
     whisper_command: str = "whisper"
-    ocr_backend: str = "tesseract"
-    ocr_languages: str = "chi_sim+eng"
+    ocr_backend: str = "none"
+    ocr_languages: str = "zh-Hans+en-US"
     ocr_min_confidence: float = 35.0
-    tesseract_command: str = "tesseract"
+    ocr_crop_min_confidence: float = 30.0
+    ocr_vision_workers: int = MAX_VISION_OCR_PROCESSES
     ffmpeg_command: str = "ffmpeg"
     ffprobe_command: str = "ffprobe"
     command_timeout_s: int = 7200
@@ -158,6 +177,10 @@ class AnalysisConfig:
     asr_auto_bgm: bool = False
     asr_bgm_model_dir: str = DEFAULT_BGM_MODEL_DIR
 
+    def __post_init__(self) -> None:
+        if self.ocr_backend == "tesseract":
+            self.ocr_backend = DEFAULT_OCR_BACKEND
+
     @property
     def asr_command(self) -> str:
         if self.asr_backend == "whisper.cpp":
@@ -168,36 +191,41 @@ class AnalysisConfig:
     def from_env(cls) -> "AnalysisConfig":
         return cls(
             visual_fps=float(os.getenv("VISUAL_FPS", "1")),
-            ocr_interval_s=float(os.getenv("OCR_INTERVAL_S", "3")),
             text_window_s=float(os.getenv("TEXT_WINDOW_S", "30")),
             text_stride_s=float(os.getenv("TEXT_STRIDE_S", "17")),
             image_width=int(os.getenv("FRAME_WIDTH", "640")),
             jpeg_quality=int(os.getenv("JPEG_QUALITY", "3")),
-            asr_backend=os.getenv("ASR_BACKEND", "whisper"),
-            asr_policy=os.getenv("ASR_POLICY", "if_no_subtitle"),
-            asr_separate_bgm=_env_bool("ASR_SEPARATE_BGM", False),
-            asr_separation_model=os.getenv("ASR_SEPARATION_MODEL", "data/models/UVR-MDX-NET-Inst_HQ_4.onnx"),
-            asr_auto_bgm=_env_bool("ASR_AUTO_BGM", False),
-            asr_bgm_model_dir=os.getenv("ASR_BGM_MODEL_DIR", DEFAULT_BGM_MODEL_DIR),
-            asr_model=os.getenv("ASR_MODEL", "base"),
-            asr_language=os.getenv("ASR_LANGUAGE", "zh"),
-            whisper_command=os.getenv("WHISPER_COMMAND", "whisper"),
-            whisper_cpp_command=os.getenv("WHISPER_CPP_COMMAND", "whisper-cli"),
-            whisper_cpp_model=os.getenv("WHISPER_CPP_MODEL") or None,
-            ocr_backend=os.getenv("OCR_BACKEND", "tesseract"),
-            ocr_region=os.getenv("OCR_REGION") or None,
-            ocr_scan_interval_s=float(os.getenv("OCR_SCAN_INTERVAL_S", "0.5")),
-            ocr_light_text=_env_bool("OCR_LIGHT_TEXT", False),
-            bailian_ocr_base_url=os.getenv("BAILIAN_OCR_BASE_URL") or None,
-            bailian_ocr_model=os.getenv("BAILIAN_OCR_MODEL", "qwen3.5-ocr"),
-            ocr_languages=os.getenv("OCR_LANGUAGES", "chi_sim+eng"),
-            ocr_min_confidence=float(os.getenv("OCR_MIN_CONFIDENCE", "35")),
-            tesseract_command=os.getenv("TESSERACT_COMMAND", "tesseract"),
             ffmpeg_command=os.getenv("FFMPEG_COMMAND", "ffmpeg"),
             ffprobe_command=os.getenv("FFPROBE_COMMAND", "ffprobe"),
             command_timeout_s=int(os.getenv("COMMAND_TIMEOUT_S", "7200")),
             keep_frames=_env_bool("KEEP_FRAMES", True),
             extract_embedded_subtitles=_env_bool("EXTRACT_EMBEDDED_SUBTITLES", True),
+            **(dict(
+                asr_backend=os.getenv("ASR_BACKEND", "none"),
+                asr_policy=os.getenv("ASR_POLICY", "if_no_subtitle"),
+                asr_separate_bgm=_env_bool("ASR_SEPARATE_BGM", False),
+                asr_separation_model=os.getenv("ASR_SEPARATION_MODEL", "data/models/UVR-MDX-NET-Inst_HQ_4.onnx"),
+                asr_auto_bgm=_env_bool("ASR_AUTO_BGM", False),
+                asr_bgm_model_dir=os.getenv("ASR_BGM_MODEL_DIR", DEFAULT_BGM_MODEL_DIR),
+                asr_model=os.getenv("ASR_MODEL", "base"),
+                asr_language=os.getenv("ASR_LANGUAGE", "zh"),
+                whisper_command=os.getenv("WHISPER_COMMAND", "whisper"),
+                whisper_cpp_command=os.getenv("WHISPER_CPP_COMMAND", "whisper-cli"),
+                whisper_cpp_model=os.getenv("WHISPER_CPP_MODEL") or None,
+            ) if ASR_RELEASED else {}),
+            **(dict(
+                ocr_backend=os.getenv("OCR_BACKEND", "none"),
+                ocr_interval_s=float(os.getenv("OCR_INTERVAL_S", "3")),
+                ocr_region=os.getenv("OCR_REGION") or None,
+                ocr_scan_interval_s=float(os.getenv("OCR_SCAN_INTERVAL_S", "0.5")),
+                ocr_light_text=_env_bool("OCR_LIGHT_TEXT", False),
+                bailian_ocr_base_url=os.getenv("BAILIAN_OCR_BASE_URL") or None,
+                bailian_ocr_model=os.getenv("BAILIAN_OCR_MODEL", "qwen3.5-ocr"),
+                ocr_languages=os.getenv("OCR_LANGUAGES", "zh-Hans+en-US"),
+                ocr_min_confidence=float(os.getenv("OCR_MIN_CONFIDENCE", "35")),
+                ocr_crop_min_confidence=float(os.getenv("OCR_CROP_MIN_CONFIDENCE", "30")),
+                ocr_vision_workers=int(os.getenv("OCR_VISION_WORKERS", str(MAX_VISION_OCR_PROCESSES))),
+            ) if OCR_RELEASED else {}),
         )
 
     def validate(self) -> None:
@@ -207,7 +235,7 @@ class AnalysisConfig:
             raise ValueError("ocr_interval_s must be positive")
         if not 0.1 <= self.ocr_scan_interval_s <= 3:
             raise ValueError("ocr_scan_interval_s must be between 0.1 and 3 seconds")
-        if self.ocr_region:
+        if self.ocr_region and self.ocr_region != "auto":
             parse_ocr_region(self.ocr_region)
         if self.text_window_s <= 0 or self.text_stride_s <= 0:
             raise ValueError("text window and stride must be positive")
@@ -215,8 +243,12 @@ class AnalysisConfig:
             raise ValueError("asr_policy must be always, if_no_subtitle, or never")
         if self.asr_backend not in {"whisper", "whisper.cpp", "none"}:
             raise ValueError("asr_backend must be whisper, whisper.cpp, or none")
-        if self.ocr_backend not in {"tesseract", "bailian", "none"}:
-            raise ValueError("ocr_backend must be tesseract, bailian, or none")
+        if self.ocr_backend not in {"vision", "bailian", "none"}:
+            raise ValueError("ocr_backend must be vision, bailian, or none")
+        if not 1 <= self.ocr_vision_workers <= MAX_VISION_OCR_PROCESSES:
+            raise ValueError(f"ocr_vision_workers must be between 1 and {MAX_VISION_OCR_PROCESSES}")
+        if not (0 <= self.ocr_min_confidence <= 100 and 0 <= self.ocr_crop_min_confidence <= 100):
+            raise ValueError("OCR confidence thresholds must be between 0 and 100")
 
     def to_dict(self) -> dict:
         values = asdict(self)

@@ -8,12 +8,40 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from video_compare_data.comparison import ReferenceLibrary
-from video_compare_data.config import load_config
+from video_compare_data.config import load_config, runtime_text_sources
 from video_compare_data.text_search import TextIndex, dialogue_segments
 from video_compare_data.text_vectors import MilvusDialogueIndex
 
 
 class TextSearchTest(unittest.TestCase):
+    def test_runtime_excludes_archived_recognition_from_direct_and_indexed_matching(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = root / "reference.sqlite3"
+            index_path = root / "dialogue.sqlite3"
+            legacy_index = TextIndex(index_path)
+            legacy_library = ReferenceLibrary(database, text_index=legacy_index)
+            cue = {"text": "仓库北门第三块砖下面藏着一把生锈的钥匙。",
+                   "start_s": 8., "end_s": 12.25, "source": "ocr"}
+            reference = {"source": {"filename": "reference.mp4", "sha256": "reference"},
+                         "media": {"duration_s": 20}, "visual": {"sampling_fps": 1, "frames": []},
+                         "text_timeline": [cue]}
+            legacy_library.add("old-ocr", "旧 OCR", "1", reference)
+            legacy_library.add("old-asr", "旧 ASR", "1", reference | {"text_timeline": [cue | {"source": "asr"}]})
+            subtitle = cue | {"source": "embedded_subtitle"}
+            legacy_library.add("subtitle", "内嵌字幕", "1", reference | {"text_timeline": [subtitle]})
+            legacy_library.sync_text_index()
+
+            sources = runtime_text_sources()
+            runtime_index = TextIndex(index_path, text_sources=sources)
+            self.assertEqual(runtime_index.find([subtitle], "query")[0], {})
+            for index in (None, runtime_index):
+                library = ReferenceLibrary(database, text_index=index, text_sources=sources)
+                query = reference | {"source": {"filename": "query.mp4", "sha256": "query"}}
+                self.assertEqual(library.compare(query, "query")["hits"], [])
+                report = library.compare(query | {"text_timeline": [subtitle]}, "query")
+                self.assertEqual({hit["reference_video"]["id"] for hit in report["hits"]}, {"subtitle"})
+
     def test_mysql_shadow_compares_candidates_times_and_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

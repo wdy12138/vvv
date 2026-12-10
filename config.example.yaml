@@ -19,9 +19,10 @@ ocr:
   base_url: null
   model: null
   api_key: null
-  region: null
+  region: null # auto, or x,y,width,height fractions
   scan_interval_s: null
   light_text: null
+  vision_workers: null # macOS Vision processes, 1–8 (default 8)
 asr:
   separate_bgm: null
   auto_bgm: null
