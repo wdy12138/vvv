@@ -17,9 +17,51 @@ from unittest.mock import MagicMock, patch
 from video_compare_data.config import AnalysisConfig, load_config
 from video_compare_data.audio_bgm import detect_bgm
 from video_compare_data.ffmpeg_service import FFmpegService, parse_subtitle_file
+from video_compare_data.hls import read_episode_streams
 from video_compare_data.ocr_service import OCRService
 from video_compare_data.pipeline import VideoAnalysisPipeline, _build_text_windows
+from video_compare_data.storage import LOCAL_MEDIA_BUCKET, RemoteStorage
 from video_compare_data.utils import normalize_text, simhash64
+
+
+class ReferenceStreamTest(unittest.TestCase):
+    def test_source_csv_uses_episode_number_even_when_rows_are_out_of_order(self):
+        import csv
+
+        streams = [{"sort": 2, "m3u8_url": "https://example.com/2.m3u8"},
+                   {"sort": 1, "m3u8_url": "https://example.com/1.m3u8"}]
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "catalog.csv"
+            with source.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["短剧ID", "集数", "分集JSON"])
+                writer.writerow(["10072", 2, json.dumps(streams)])
+            self.assertEqual(read_episode_streams(source), [
+                ("10072", "2", "https://example.com/2.m3u8"),
+                ("10072", "1", "https://example.com/1.m3u8"),
+            ])
+
+    def test_offline_uses_disk_and_online_reads_hls_without_disk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            raw = root / "001.mp4"
+            raw.write_bytes(b"reference")
+            asset = {"bucket": LOCAL_MEDIA_BUCKET, "object_key": raw.name, "filename": raw.name,
+                     "size_bytes": raw.stat().st_size, "object_version": str(raw.stat().st_mtime_ns),
+                     "hls_url": "https://example.com/1.m3u8"}
+            storage = RemoteStorage.__new__(RemoteStorage)
+            storage.local_media_dir = root
+            self.assertEqual(storage.materialize(asset, root / "scratch"), raw)
+            storage.local_media_dir = None
+
+            def remux(url, destination, **_):
+                self.assertEqual(url, asset["hls_url"])
+                destination.write_bytes(b"from stream")
+
+            with patch("video_compare_data.storage.remux_episode", side_effect=remux) as convert:
+                result = storage.materialize(asset, root / "scratch", prefer_hls=True)
+                self.assertEqual(result.read_bytes(), b"from stream")
+                convert.assert_called_once()
 
 
 class BailianOCRTest(unittest.TestCase):

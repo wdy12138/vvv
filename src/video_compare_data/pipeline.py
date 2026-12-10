@@ -14,7 +14,7 @@ from . import __version__
 from .asr_service import ASRService
 from .audio_bgm import detect_bgm
 from .audio_separation import separate_dialogue
-from .config import AnalysisConfig, parse_ocr_region
+from .config import AnalysisConfig, parse_ocr_region, sscd_dimensions
 from .errors import VideoDataError
 from .ffmpeg_service import FFmpegService
 from .ocr_service import OCRService
@@ -171,7 +171,7 @@ class VideoAnalysisPipeline:
             stage = time.perf_counter()
             source_sha256 = sha256_file(video_path)
             timings["source_hash_s"] = round(time.perf_counter() - stage, 3)
-            if sample_rate:
+            if sample_rate and self.config.extract_audio_track:
                 stage = time.perf_counter()
                 try:
                     audio_discontinuity = ffmpeg.has_audio_timestamp_discontinuity(video_path, sample_rate)
@@ -189,15 +189,18 @@ class VideoAnalysisPipeline:
         warnings.extend(ocr_warnings)
 
         timeline = _build_text_timeline(subtitle_segments, asr_segments, ocr_segments)
+        text_enabled = self.config.extract_embedded_subtitles or not (
+            self.config.asr_backend == self.config.ocr_backend == "none"
+        )
         windows = _build_text_windows(
             timeline,
             duration_s,
             self.config.text_window_s,
             self.config.text_stride_s,
-        )
+        ) if text_enabled else []
 
         expected_visual = math.ceil(duration_s * self.config.visual_fps) if duration_s > 0 else 0
-        expected_ocr = math.ceil(duration_s / ocr_interval) if duration_s > 0 else 0
+        expected_ocr = math.ceil(duration_s / ocr_interval) if duration_s > 0 and self.config.ocr_backend != "none" else 0
         if expected_visual and len(visual_frames) < max(1, expected_visual - 1):
             warnings.append(
                 f"visual frame coverage is lower than expected ({len(visual_frames)}/{expected_visual})"
@@ -226,13 +229,14 @@ class VideoAnalysisPipeline:
                 "ffmpeg": tool_version(self.config.ffmpeg_command),
                 "ffprobe": tool_version(self.config.ffprobe_command),
                 "whisper_command": shutil.which(self.config.asr_command),
-                "tesseract": tool_version(self.config.tesseract_command),
+                "tesseract": tool_version(self.config.tesseract_command) if self.config.ocr_backend == "tesseract" else None,
             },
             "artifacts": {
                 "audio_wav": audio_path,
                 "embedded_subtitles": subtitle_artifacts,
                 "visual_frames_dir": output_dir / "frames" / "visual" if self.config.keep_frames else None,
-                "ocr_frames_dir": output_dir / "frames" / "ocr" if self.config.keep_frames else None,
+                "ocr_frames_dir": output_dir / "frames" / "ocr"
+                if self.config.keep_frames and self.config.ocr_backend != "none" else None,
             },
             "visual": {
                 "sampling_fps": self.config.visual_fps,
@@ -241,9 +245,9 @@ class VideoAnalysisPipeline:
                 "descriptor_generation": {
                     "status": "not_generated",
                     "recommended_model": "Meta SSCD",
-                    "expected_dimensions": 512,
+                    "expected_dimensions": sscd_dimensions(),
                     "storage_dtype": "float32",
-                    "note": "The Milvus search service can generate SSCD descriptors from these samples at indexing or query time.",
+                    "note": "The Milvus search service can generate SSCD and ISC21 descriptors at indexing or query time.",
                 },
             },
             "subtitles": {
@@ -316,9 +320,11 @@ class VideoAnalysisPipeline:
         timings["subtitles_s"] = round(time.perf_counter() - stage, 3)
 
         stage = time.perf_counter()
-        audio_path = ffmpeg.extract_audio(video_path, output_dir / "audio" / "mono_16k.wav")
-        if audio_path is None and media.get("audio_streams"):
-            warnings.append("audio stream was reported but could not be extracted")
+        audio_path = None
+        if self.config.extract_audio_track:
+            audio_path = ffmpeg.extract_audio(video_path, output_dir / "audio" / "mono_16k.wav")
+            if audio_path is None and media.get("audio_streams"):
+                warnings.append("audio stream was reported but could not be extracted")
         timings["audio_extract_s"] = round(time.perf_counter() - stage, 3)
 
         run_asr = self.config.asr_policy == "always" or (
@@ -366,7 +372,7 @@ class VideoAnalysisPipeline:
             asr_segments = []
             asr_metadata = {
                 "backend": self.config.asr_backend,
-                "status": "skipped_embedded_subtitle" if subtitle_segments else "disabled_by_policy",
+                "status": "disabled_by_policy" if self.config.asr_policy == "never" else "skipped_embedded_subtitle",
                 "segment_count": 0,
             }
         timings["asr_s"] = round(time.perf_counter() - stage, 3)

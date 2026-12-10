@@ -3,20 +3,20 @@
 这个项目把视频拆成可用于比对的基础数据，并与预先入库的参考视频查重。抽取口径参考飞书文章《小说/视频在视频库比对查重》的视频查重章节。
 
 - FFmpeg/FFprobe：媒体元数据、16 kHz 单声道音频、每秒 1 帧画面、每 3 秒 OCR 帧。
-- 画面：抽帧后记录精确 MD5、64 位 dHash 和水平镜像 dHash，JPEG 可临时使用或按配置保留。启用 Milvus 后可以用 Meta SSCD 生成并索引 512 维复制检测向量。
+- 画面：抽帧后记录精确 MD5、64 位 dHash 和水平镜像 dHash，JPEG 可临时使用或按配置保留。启用 Milvus 后可以用 Meta SSCD 生成复制检测向量。
 - 文字：优先读取内嵌字幕；没有字幕时调用本地 Whisper；Tesseract OCR 独立补充画面文字。所有结果保留双侧对齐所需的起止时间。
 - 检索窗口：按 30 秒窗口、17 秒步长汇总字幕/ASR/OCR，输出规范化文字和字符 SimHash。
 - 可追溯性：输出文件 SHA-256、模型/工具配置、覆盖率、警告、耗时和相对产物路径，支持按文件版本与模型版本做增量重建。
 
-工作台可使用 MySQL、S3 兼容对象存储和 Milvus。也可以单机使用 SQLite 和本地媒体。配置 Milvus 后，画面候选由二进制 dHash 和浮点 SSCD 索引返回，Python 根据匹配帧的时间戳确认片段。完全相同的文件使用 SHA-256 判定。文字可通过 SQLite FTS5 或 MySQL ngram 做字面检索，也可以通过本地 BGE 模型与 Milvus 做语义检索。
+工作台的查重和入库只抽取画面。工作台可使用 MySQL、S3 兼容对象存储和 Milvus，也可以单机使用 SQLite 和本地媒体。配置 Milvus 后，dHash、SSCD 和 ISC21 通过各自的索引召回画面，服务根据匹配帧的时间戳确认片段。完全相同的文件使用 SHA-256 判定。上面的音频和文字抽取可通过独立的 `video-data analyze` 命令使用。
 
-## 视频字幕和对白检索
+## 命令行字幕和对白工具
 
 - 优先索引带起止时间的内嵌字幕和 ASR 对白，两者都没有可用文本时使用画面 OCR。通过 OpenCC 统一简繁用于搜索，证据展示原文。
 - SQLite FTS5 使用字符三元组找字面接近的片段，并存放原文与起止时间。本地 `BAAI/bge-small-zh-v1.5` 把每段对白编码为 512 维 FP32 向量。Milvus 在独立的 BGE 集合中使用 HNSW 和余弦相似度召回对白，再按片段键关联 SQLite 中的原文与时间。匹配的对白按双方的时间顺序和时间偏移分组，弱语义单句不会独立成为片段命中。
 - 安装 `pip install -e '.[api,bge,milvus]'`，设置官方模型目录 `BGE_MODEL_DIR` 和 Milvus 地址 `MILVUS_URI`。可通过 `TEXT_INDEX_PATH` 指定 SQLite 索引路径，`BGE_MIN_SCORE` 的初始值为 0.73。只配置 `TEXT_INDEX_PATH` 会运行 FTS5。11434 使用 `data/video-dialogue.sqlite3`。
-- 使用与服务相同的配置执行 `video-data index-text` 可回填已有分集。旧 SQLite 向量在 Milvus 确认可读后才清理，迁移可重跑。增量入库更新已启用的索引，查重时会重试缺失的索引。Milvus 暂不可用时仍可进行字面检索。API 报告通过 `text_backend`、`bge_vector_store` 和每对对白的 `retrieval` 标记实际检索方式，并返回两侧各自的起止时间。
-- MySQL 文字索引使用 `FULLTEXT … WITH PARSER ngram`，查询和 FTS5 共用三字符查询词及字面复核规则。设置 `text_search.lexical_mode` 为 `shadow` 时，两套索引均随入库更新，服务使用 FTS5 返回正式结果。使用 `video-data compare-text <任务ID> <任务ID>` 可在同一批已完成的待检任务上比较候选、字面复核命中、最终证据和双方时间。此命令共用同一次 Milvus BGE 检索，不覆盖工作台原有报告。设为 `mysql_ngram` 后，正式查重优先查 MySQL，异常时回退到 FTS5。设为 `fts5` 可停用 MySQL 文字索引。
+- `video-data index-text` 可索引已有分集的历史文本。旧 SQLite 向量在 Milvus 确认可读后才清理，迁移可重跑。Milvus 暂不可用时仍可进行字面检索。
+- MySQL 文字索引使用 `FULLTEXT … WITH PARSER ngram`，查询和 FTS5 共用三字符查询词及字面复核规则。使用 `video-data compare-text <任务ID> <任务ID>` 可在已有文本数据的待检任务上比较候选、字面复核命中、最终证据和双方时间。此命令共用同一次 Milvus BGE 检索，并保留工作台原有报告。
 
 ## 连接配置
 
@@ -87,7 +87,13 @@ asr:
 
 本机 11434 部署使用 MySQL 8.4、RustFS 1.0.7 和 Milvus 2.6.27，三个存储服务都仅通过回环地址访问。服务启动脚本在 `data/run/start-video-data.sh`，本机凭据保存在权限受限的 `data/run/storage.env`。
 
-## Milvus 和 SSCD
+### 离线建库与 M3U8 回放
+
+使用目标参考库的连接配置执行 `video-data import-reference-streams <元数据.csv>`。命令按 CSV 中的 `短剧ID` 和 `分集JSON[].sort` 保存 `m3u8_url`，可重复执行，也可在分析分集前执行。带来源短剧 ID 的本地参考分集登记入库后即自动关联。
+
+入库时仍从移动硬盘读取 MP4。已经关联 M3U8 的分集在线播放时优先使用 HLS。查重取帧、兼容播放和下载可按需读取同一 M3U8。下载包和兼容播放的临时 MP4 随请求结束清理。分集的原片路径供离线处理使用，离线补建画面索引可执行 `video-data index-visual --offline-media`。抽取清单及各检索索引仍由现有目录和连接配置管理。
+
+## Milvus 视觉索引
 
 下载官方 `sscd_disc_mixup` TorchScript 权重到本地。Docker 模式把 Milvus 数据写入独立卷，参考库继续使用 `./data`。
 
@@ -110,12 +116,23 @@ video-data index-visual
 video-data-api
 ```
 
-- dHash 索引存参考侧原始指纹。查询侧用原始和镜像指纹检索同一个集合。SSCD 使用 `FLOAT_VECTOR` 保存模型输出的 512 维 FP32 向量，按余弦相似度检索。启用 MySQL 时，帧记录包含自增媒体资产 ID 和毫秒时间戳。SSCD 的模型文件哈希参与集合命名。查询侧检查原始方向和三个直角旋转。
+- dHash 索引存参考侧原始指纹。查询侧用原始和镜像指纹检索同一个集合。SSCD 使用 `FLOAT_VECTOR` 保存模型输出的 FP32 向量，按余弦相似度检索。Mixup 默认使用 512 维，使用 `sscd_disc_large` 权重时设置 `SSCD_DIMENSIONS=1024`。模型文件哈希和非默认维度参与 SSCD 集合命名。启用 MySQL 时，帧记录包含自增媒体资产 ID 和毫秒时间戳。查询侧检查原始方向和三个直角旋转。
 - 默认二进制索引为 `BIN_IVF_FLAT`，浮点索引为 HNSW。 `MILVUS_DHASH_INDEX=BIN_FLAT` 可用于精确二进制搜索，需使用新的 `MILVUS_COLLECTION_PREFIX`。 `MILVUS_TOP_K` 默认 40， `SSCD_MIN_SCORE` 默认 0.75。近似检索和 Top K 都可能丢失候选，阈值应根据实际视频验证。
-- 新分集提交后分别写入 dHash 和已启用的 SSCD 索引。查询会补齐 dHash 索引，并使用已建成的 SSCD 索引。用 `video-data index-visual` 回填历史分集的 SSCD，缺少历史帧图时会从原视频重新抽帧。使用 `--rebuild` 可重写已有索引记录。如果更换一套短剧库，给它分配独立的 `MILVUS_COLLECTION_PREFIX`。外部 Milvus 可通过 `MILVUS_TOKEN` 和 `MILVUS_DB` 配置连接。
+- 新分集提交后写入 dHash 和所有已启用的视觉向量索引。查询补齐 dHash，并使用已建成的向量索引。用 `video-data index-visual` 回填历史分集的向量，缺少帧图时从原视频重新抽帧。使用 `--rebuild` 可重写已有索引记录。如果更换一套短剧库，给它分配独立的 `MILVUS_COLLECTION_PREFIX`。外部 Milvus 可通过 `MILVUS_TOKEN` 和 `MILVUS_DB` 配置连接。
 - `SSCD_DEVICE=mps` 可在支持 Metal 的 Apple 芯片上加速推理。`SSCD_IMAGE_SIZE` 和 `SSCD_FRAME_STRIDE` 的默认值分别为 `320` 和 `1`。改变尺寸或采样间隔会启用另一个 SSCD 集合，需重新回填，dHash 集合继续使用。
+- `SSCD_PREPROCESS=crop_and_fit` 逐帧裁掉黑边，并按比例缩放后用中性色填充到模型输入尺寸。建库和查询使用相同的预处理及独立 SSCD 集合。默认 `square` 使用原有的方形缩放。
 - 安装 `visual-geometry` 并将 `SSCD_GEOMETRY_MIN_SCORE` 设为低于 `SSCD_MIN_SCORE` 的值，可对较弱的 SSCD 候选执行局部特征匹配与仿射验证。须有多个画面支持同一时间对齐才会加入结果，直接命中的画面和文字仍按原来的规则处理。
-- 未配置 Milvus 时使用原有本地比对。Milvus 或模型暂不可用时，查重回退到本地 dHash 和文字比对，并在报告中标记。配置 Milvus 时，命中的画面支持 0.5～2.5 倍固定变速的时间拟合及对齐预览。速度持续变化的镜头和重度裁剪仍可能漏检。
+- 未配置 Milvus 时使用本地画面指纹。单路向量检索失败时，查重继续使用其余可用的视觉通道，并在报告中标记。配置 Milvus 时，命中的画面支持 0.5～2.5 倍固定变速的时间拟合及对齐预览。
+
+启用 ISC21 时，从 [ISC21 官方仓库](https://github.com/lyakaap/ISC21-Descriptor-Track-1st#usage) 获取 `isc_ft_v107.pth.tar`，再导出一次 TorchScript。
+
+```bash
+python -m pip install 'timm>=1,<2'
+python -m video_compare_data.export_isc21 data/models/isc_ft_v107.pth.tar data/models/isc_ft_v107.torchscript.pt
+export ISC21_MODEL="$PWD/data/models/isc_ft_v107.torchscript.pt"
+```
+
+ISC21 使用 512×512 输入和 256 维向量，采样步长沿用 `SSCD_FRAME_STRIDE`，设备默认沿用 `SSCD_DEVICE`，也可用 `ISC21_DEVICE` 单独设置。它通过自己的 Milvus 集合按余弦相似度召回，与 SSCD 分别验证时序，再合并同源且重叠的片段。查重报告的 `visual_models` 列出实际执行检索的向量模型。
 
 ## 快速开始
 
@@ -226,6 +243,7 @@ output/
 
 - `GET /healthz`：检查 FFmpeg、Whisper、Tesseract 可用性。
 - `POST /v1/jobs`：上传 `video` 并返回任务 ID。指定 `library_title` 时按剧名入库。指定 `library_series_id` 时直接添加到已有作品，可通过 `library_title`、`library_metadata`、`library_cover` 同步修改资料。两种方式的 `library_episode` 均可选。
+  - 查重和参考视频入库使用画面指纹与视觉向量。OCR、ASR、内嵌字幕抽取和解码 WAV 可通过独立的 `video-data analyze` 命令使用。
 - `GET /v1/jobs/{job_id}`：查询 `queued/running/completed/failed`。
 - `GET /v1/jobs/{job_id}/manifest`：读取完成后的数据清单。
 - `GET /v1/jobs/{job_id}/artifacts/{path}`：下载输出目录内的单个产物。

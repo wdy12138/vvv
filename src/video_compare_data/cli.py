@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .comparison import ReferenceLibrary
 from .config import AnalysisConfig, ServiceConfig, load_config
+from .hls import read_episode_streams
 from .pipeline import VideoAnalysisPipeline
 from .storage import RemoteStorage
 from .text_search import TextIndex
@@ -40,7 +41,10 @@ def _parser() -> argparse.ArgumentParser:
     analyze.add_argument("--discard-frames", action="store_true")
     index = subparsers.add_parser("index-visual", help="populate the configured Milvus collections from the reference library")
     index.add_argument("--rebuild", action="store_true", help="upsert all reference frames even if previously indexed")
+    index.add_argument("--offline-media", action="store_true", help="read indexed source frames from the offline media disk")
     subparsers.add_parser("migrate-storage", help="copy the local catalog, completed media and reports to MySQL and S3")
+    streams = subparsers.add_parser("import-reference-streams", help="import episode M3U8 URLs from the source catalog CSV")
+    streams.add_argument("csv", type=Path)
     subparsers.add_parser("index-text", help="backfill the video dialogue FTS5 and BGE index")
     audit = subparsers.add_parser("compare-text", help="compare SQLite and MySQL text retrieval on completed jobs")
     audit.add_argument("job_ids", nargs="+")
@@ -54,6 +58,17 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
+    if args.command == "import-reference-streams":
+        try:
+            storage = RemoteStorage.from_env()
+            if storage is None:
+                raise ValueError("请使用参考库的 MySQL 和对象存储配置")
+            result = storage.import_reference_streams(read_episode_streams(args.csv))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": True} | result))
+        return 0
     if args.command in {"index-visual", "index-text", "migrate-storage", "compare-text"}:
         try:
             jobs = ServiceConfig.from_env().jobs_dir
@@ -72,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("对比字面检索需要配置 MySQL")
                 index.configure_mysql(storage, mode)
                 frames = MilvusFrameIndex.from_env(jobs, asset_locations=storage is not None) if args.command == "compare-text" else None
-                library = ReferenceLibrary(path, frames, storage=storage, text_index=index)
+                library = ReferenceLibrary(path, frames, storage=storage, text_index=index, prefer_hls=True)
                 count, ready = library.sync_text_index()
                 if not ready:
                     raise ValueError("FTS5 已写入，部分 BGE 索引等待重试")
@@ -96,7 +111,8 @@ def main(argv: list[str] | None = None) -> int:
                 index = MilvusFrameIndex.from_env(jobs, asset_locations=storage is not None)
                 if index is None:
                     raise ValueError("请配置 MILVUS_URI")
-                count = ReferenceLibrary(path, index, storage=storage).sync_index(rebuild=args.rebuild)
+                library = ReferenceLibrary(path, index, storage=storage, prefer_hls=not args.offline_media)
+                count = library.sync_index(rebuild=args.rebuild)
                 result = {"indexed_episodes": count}
             print(json.dumps({"ok": True} | result))
         except Exception as exc:

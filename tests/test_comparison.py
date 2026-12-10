@@ -8,6 +8,8 @@ from unittest.mock import Mock, patch
 from video_compare_data.comparison import (
     ReferenceLibrary, _deduplicate_comparison_hits, _score_short_match, _timed_chains, compare_reference,
 )
+from video_compare_data.errors import CommandError
+from video_compare_data.sscd import SSCDEncoder, _crop_and_fit_frame
 from video_compare_data.vector_search import MilvusFrameIndex
 from video_compare_data.visual_geometry import CropVerifier
 
@@ -302,3 +304,106 @@ class ComparisonTest(unittest.TestCase):
             requests = index.client.search.call_args_list
             self.assertEqual(requests[1].kwargs["data"], [bytes.fromhex("0807060504030201")])
             self.assertEqual(requests[2].kwargs["search_params"]["metric_type"], "COSINE")
+
+    def test_search_returns_separate_evidence_from_both_descriptor_models(self):
+        with tempfile.TemporaryDirectory() as root:
+            index = MilvusFrameIndex("http://localhost:19530", Path(root))
+            index.client = Mock()
+            index.sscd_name, index.isc21_name = "sscd", "isc21"
+            index.encoder = Mock(frame_stride=2)
+            index.isc21_encoder = Mock(frame_stride=2)
+            index.encoder.encode.return_value = [(0., [1.] + [0.] * 511)]
+            index.isc21_encoder.encode.return_value = [(0., [1.] + [0.] * 255)]
+            hit = {"entity": {"episode_id": "reference", "timestamp_s": 9}, "distance": .9}
+            index.client.search.side_effect = [[[hit]], [[hit]]]
+            searched = []
+            anchors = index.find("query", "clip.mp4", {"fps": 2, "duration_s": 10, "frames": [{"timestamp_s": 0}]},
+                                 searched_models=searched)["reference"]
+            self.assertEqual(searched, ["sscd", "isc21"])
+            self.assertEqual(set(anchors) & {"sscd", "isc21"}, {"sscd", "isc21"})
+            calls = index.client.search.call_args_list
+            self.assertEqual([(c.args[0],len(c.kwargs["data"][0])) for c in calls], [("sscd",512),("isc21",256)])
+
+    def test_query_retries_sscd_frame_extraction_once_before_dhash_fallback(self):
+        rgb = bytes(224 * 224 * 3)
+        error = CommandError("ffmpeg exited with -5")
+        cases = [
+            ("command failure then success", [error, rgb], True),
+            ("incomplete output then success", [b"", rgb], True),
+            ("both attempts fail", [error, error], False),
+        ]
+        for scenario, attempts, recovered in cases:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as root:
+                index = MilvusFrameIndex("http://localhost:19530", Path(root))
+                index.client = Mock()
+                index.sscd_name = "test_sscd"
+                encoder = SSCDEncoder.__new__(SSCDEncoder)
+                encoder.device = "cpu"
+                encoder.image_size = 224
+                encoder.frame_stride = 2
+                encoder.crop_and_fit = False
+                encoder.torch = Mock()
+                encoder._infer = Mock(return_value=[[1.] + [0.] * 511])
+                index.encoder = encoder
+                entity = {"episode_id": "reference", "timestamp_s": 10.5}
+                index.client.search.side_effect = [
+                    [[{"entity": entity, "distance": 4}]],
+                    [[{"entity": entity, "distance": 1}]],
+                ]
+                payload = {"fps": 2, "frames": [{"timestamp_s": 0, "dhash64": "0102030405060708"}]}
+                warnings = []
+                with patch("video_compare_data.sscd.FFmpegService") as ffmpeg:
+                    extract = ffmpeg.return_value.extract_rgb_samples
+                    extract.side_effect = attempts
+                    with self.assertLogs("video_compare_data", level="WARNING"):
+                        anchors = index.find("query", "clip.mp4", payload, warnings=warnings)["reference"]
+                self.assertEqual(extract.call_count, 2)
+                self.assertEqual(extract.call_args_list[0], extract.call_args_list[1])
+                self.assertIn("visual", anchors)
+                self.assertEqual("sscd" in anchors, recovered)
+                self.assertEqual(warnings, [] if recovered else ["SSCD 暂不可用，本次画面匹配使用 dHash。"])
+
+    def test_milvus_sscd_schema_uses_the_encoder_dimension(self):
+        try:
+            from pymilvus import DataType
+        except ImportError:
+            self.skipTest("optional Milvus dependency")
+
+        with tempfile.TemporaryDirectory() as root:
+            index = MilvusFrameIndex("http://localhost:19530", Path(root))
+            index.model_path = "large.pt"
+            encoder = Mock(version="large_d1024", dimensions=1024)
+            with (
+                patch("video_compare_data.vector_search.SSCDEncoder", return_value=encoder),
+                patch("pymilvus.MilvusClient") as client_cls,
+                patch.object(index, "_validate_collection") as validate,
+            ):
+                client = client_cls.return_value
+                client.has_collection.return_value = False
+                self.assertTrue(index.initialize())
+
+            self.assertEqual(index.sscd_name, index.prefix + "_sscd_large_d1024")
+            vector_fields = [call for call in client.create_schema.return_value.add_field.call_args_list
+                             if call.args[0] == "vector"]
+            self.assertEqual([(call.args[1], call.kwargs["dim"]) for call in vector_fields],
+                             [(DataType.BINARY_VECTOR, 64), (DataType.FLOAT_VECTOR, 1024)])
+            validate.assert_any_call(client, index.sscd_name, DataType.FLOAT_VECTOR, 1024, "HNSW", False)
+
+    def test_sscd_crop_and_fit_preserves_the_picture_ratio(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("optional SSCD dependency")
+
+        for box, expected in [((0, 25, 100, 75), (0, 20, 80, 60)), ((25, 0, 75, 100), (20, 0, 60, 80))]:
+            with self.subTest(box=box):
+                source = Image.new("RGB", (100, 100), (8, 8, 8))
+                source.paste((200, 90, 40), box)
+                fitted = _crop_and_fit_frame(source, 80)
+                mask = fitted.getchannel("R").point(lambda value: 255 if value == 200 else 0)
+                self.assertEqual(fitted.size, (80, 80))
+                self.assertEqual(mask.getbbox(), expected)
+
+        dark = Image.new("RGB", (100, 100), (8, 8, 8))
+        dark.paste((200, 90, 40), (45, 45, 55, 55))
+        self.assertEqual(_crop_and_fit_frame(dark, 80).getpixel((0, 0)), (8, 8, 8))

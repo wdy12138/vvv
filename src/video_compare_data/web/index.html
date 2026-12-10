@@ -7,7 +7,8 @@
   <link rel="stylesheet" href="/console-assets/shell.css?v=6">
   <link rel="stylesheet" href="/console-assets/workbench.css?v=6">
   <link rel="stylesheet" href="/console-assets/library.css?v=7">
-  <script src="/console-assets/workbench.js?v=15" defer></script>
+  <script src="/console-assets/vendor/hls.light-1.7.3.min.js" defer></script>
+  <script src="/console-assets/workbench.js?v=20" defer></script>
   <script src="/console-assets/library.js?v=6" defer></script>
 </head>
 <body class="studio">
@@ -23,7 +24,7 @@
   <div id="workbench">
     <section class="intro">
       <h1>视频查重工作台</h1>
-      <p>比对视频的画面与对白，定位需要复核的相似片段。</p>
+      <p>比对视频画面，定位需要复核的相似片段。</p>
     </section>
     <div class="overview">
       <section class="panel upload-panel" aria-labelledby="upload-title">
@@ -33,11 +34,6 @@
             <div><span class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span><strong id="file-name">拖放待检视频</strong><p id="file-size">支持 MP4、MOV、MKV 等常见格式</p></div>
             <button class="button" type="button" id="pick">选择视频</button>
             <input id="query-file" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
-          </div>
-          <div class="media-options" role="group" aria-label="识别选项">
-            <label><input name="ocr_region" type="checkbox" value="0.08,0.68,0.84,0.25">只识别底部字幕</label>
-            <label><input name="ocr_light_text" type="checkbox" value="true">突出浅色字幕</label>
-            <label><input name="separate_bgm" type="checkbox" value="true">手动分离背景音乐</label>
           </div>
           <div class="upload-footer">
             <p id="task-state" aria-live="polite">等待提交</p>
@@ -56,7 +52,6 @@
         <div class="scope-count"><strong id="scope-total">—</strong><span>个参考视频</span></div>
         <div class="scope-bars">
           <div><div><span>画面指纹</span><span id="visual-count">—</span></div><progress id="visual-progress" value="0" max="1" aria-label="画面指纹覆盖"></progress></div>
-          <div><div><span>字幕与对白</span><span id="text-count">—</span></div><progress id="text-progress" value="0" max="1" aria-label="字幕与对白覆盖"></progress></div>
         </div>
       </section>
     </div>
@@ -136,11 +131,6 @@
           <span>参考视频</span>
           <div class="file-control"><button class="button small" type="button">选择视频</button><span data-file-name aria-live="polite"></span></div>
           <input name="video" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
-        </div>
-        <div class="media-options">
-          <label><input name="ocr_region" type="checkbox" value="0.08,0.68,0.84,0.25">只识别底部字幕</label>
-          <label><input name="ocr_light_text" type="checkbox" value="true">突出浅色字幕</label>
-          <label title="未勾选时自动判断配乐和对白是否重叠"><input name="separate_bgm" type="checkbox" value="true">强制分离背景音乐</label>
         </div>
         <div class="upload-field" data-file-picker>
           <span>作品封面</span>

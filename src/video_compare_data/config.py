@@ -124,6 +124,13 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def sscd_dimensions() -> int:
+    dimensions = int(os.getenv("SSCD_DIMENSIONS", "512"))
+    if dimensions not in {512, 1024}:
+        raise ValueError("SSCD_DIMENSIONS 必须为 512 或 1024")
+    return dimensions
+
+
 @dataclass(slots=True)
 class AnalysisConfig:
     visual_fps: float = 1.0
@@ -146,6 +153,7 @@ class AnalysisConfig:
     command_timeout_s: int = 7200
     keep_frames: bool = True
     extract_embedded_subtitles: bool = True
+    extract_audio_track: bool = True
     whisper_cpp_command: str = "whisper-cli"
     whisper_cpp_model: str | None = None
     bailian_ocr_base_url: str | None = None
@@ -199,6 +207,16 @@ class AnalysisConfig:
             keep_frames=_env_bool("KEEP_FRAMES", True),
             extract_embedded_subtitles=_env_bool("EXTRACT_EMBEDDED_SUBTITLES", True),
         )
+
+    @classmethod
+    def visual_only_from_env(cls) -> "AnalysisConfig":
+        config = cls.from_env()
+        config.ocr_backend = config.asr_backend = "none"
+        config.ocr_region = None
+        config.asr_policy = "never"
+        config.asr_auto_bgm = config.asr_separate_bgm = False
+        config.extract_audio_track = config.extract_embedded_subtitles = False
+        return config
 
     def validate(self) -> None:
         if self.visual_fps <= 0:

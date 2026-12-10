@@ -249,6 +249,25 @@ class FFmpegService:
             rendition.replace(output_path)
         return output_path
 
+    def crop_panels(
+        self, video_path: Path, output_dir: Path, regions: list[tuple[int, int, int, int]],
+    ) -> list[Path]:
+        split_labels = [f"[panel{i}]" for i in range(len(regions))]
+        filters = [f"[0:v:0]split={len(regions)}{''.join(split_labels)}"]
+        outputs = [output_dir / f"panel-{i + 1}.mp4" for i in range(len(regions))]
+        maps = []
+        for i, ((x, y, width, height), output) in enumerate(zip(regions, outputs)):
+            filters.append(f"{split_labels[i]}crop={width}:{height}:{x}:{y}:exact=1[crop{i}]")
+            maps.extend([
+                "-map", f"[crop{i}]", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12",
+                "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-threads:v", "1", str(output),
+            ])
+        run_command([
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2",
+            "-filter_complex_threads", "1", "-i", str(video_path), "-filter_complex", ";".join(filters), *maps,
+        ], timeout_s=self.config.command_timeout_s)
+        return outputs
+
     def extract_frames(
         self,
         video_path: Path,
@@ -289,9 +308,17 @@ class FFmpegService:
         x, y, width, height = region
         return f"crop=iw*{width}:ih*{height}:iw*{x}:ih*{y},{scale}"
 
-    def extract_rgb_samples(self, video_path: Path, *, fps: float, stride: int, size: int) -> bytes:
+    def extract_rgb_samples(self, video_path: Path, *, fps: float, stride: int, size: int,
+                            preserve_aspect: bool = False) -> bytes:
         # Select after the same fps filter as the analysis pipeline so frame indices retain their timestamps.
-        filters = f"fps={fps},select=not(mod(n\\,{stride})),scale={size}:{size}:flags=bilinear,format=rgb24"
+        scale = f"scale={size}:{size}:flags=bilinear"
+        if preserve_aspect:
+            scale = (
+                f"scale=w='if(gte(dar,1),{size},max(1,round({size}*dar)))'"
+                f":h='if(gte(dar,1),max(1,round({size}/dar)),{size})':flags=bilinear,"
+                f"setsar=1,format=rgb24,pad={size}:{size}:(ow-iw)/2:(oh-ih)/2"
+            )
+        filters = f"fps={fps},select=not(mod(n\\,{stride})),{scale},format=rgb24"
         return run_command(
             [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2", "-i", str(video_path),
              "-map", "0:v:0", "-vf", filters, "-fps_mode", "passthrough", "-threads:v", "1",

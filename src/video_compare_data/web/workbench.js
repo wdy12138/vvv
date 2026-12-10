@@ -2,7 +2,7 @@
 
 const el = (id) => document.getElementById(id);
 const validId = /^[0-9a-f]{32}$/;
-const kindLabels = { identical: "文件重复", visual: "画面相似", mirror: "镜像画面", sscd: "画面特征相似", text: "对白或字幕相似" };
+const kindLabels = { identical: "文件重复", visual: "画面相似", mirror: "镜像画面", sscd: "画面特征相似", isc21: "ISC21 画面特征相似", text: "对白或字幕相似" };
 const queryFile = el("query-file");
 const libraryDialog = el("library-dialog");
 const evidenceDialog = el("evidence-dialog");
@@ -17,17 +17,9 @@ let lookupReport = null;
 let paired = false;
 let pairPlayAttempt = 0;
 let mediaRanges = [];
-
-for (const options of document.querySelectorAll(".media-options")) {
-  const region = options.querySelector('[name="ocr_region"]');
-  const light = options.querySelector('[name="ocr_light_text"]');
-  light.addEventListener("change", () => {
-    if (light.checked) region.checked = true;
-  });
-  region.addEventListener("change", () => {
-    if (!region.checked) light.checked = false;
-  });
-}
+let referenceStreamVersion = 0;
+let referenceHls = null;
+let referenceStreamFallback = null;
 
 function node(tag, text, css) {
   const item = document.createElement(tag);
@@ -96,7 +88,7 @@ function stateText(job) {
     return "查重完成";
   }
   if (job.status === "failed") return job.error || "处理失败";
-  return { comparing: "正在检索参考库…", indexing: "正在写入参考库…", extracting: "正在提取画面和文字…" }[job.stage] || "正在处理视频…";
+  return { comparing: "正在检索参考库…", indexing: "正在写入参考库…", extracting: "正在提取画面…" }[job.stage] || "正在处理视频…";
 }
 
 async function watchJob(id, onState, canceled = () => false) {
@@ -124,11 +116,9 @@ function renderLibrary(data) {
   const { items, scope } = data;
   el("scope-total").textContent = scope.episodes;
   el("scope-summary").textContent = scope.episodes ? "可检索已入库的分集" : "先在短剧库入库视频";
-  for (const key of ["visual", "text"]) {
-    el(key + "-count").textContent = scope[key] + " / " + scope.episodes;
-    el(key + "-progress").max = Math.max(1, scope.episodes);
-    el(key + "-progress").value = scope[key];
-  }
+  el("visual-count").textContent = scope.visual + " / " + scope.episodes;
+  el("visual-progress").max = Math.max(1, scope.episodes);
+  el("visual-progress").value = scope.visual;
   el("library-list").textContent = items.length ? "已入库 " + items.length + " 个分集视频" : "";
 }
 
@@ -146,31 +136,71 @@ function resultsState(description, empty) {
   el("result-empty").textContent = empty || "";
 }
 
+function groupComparisonHits(hits) {
+  const groups = [];
+  const ranked = hits.map((hit, index) => ({ hit, index })).sort((a, b) => b.hit.score - a.hit.score);
+  for (const entry of ranked) {
+    const { hit } = entry;
+    const group = groups.find((entries) => entries.every(({ hit: other }) =>
+      hit.reference_video.id === other.reference_video.id &&
+      hit.query_region?.id === other.query_region?.id &&
+      ["query", "reference"].every((side) => {
+        const a = hit[side];
+        const b = other[side];
+        const overlap = Math.min(a.end_s, b.end_s) - Math.max(a.start_s, b.start_s);
+        const shorter = Math.min(a.end_s - a.start_s, b.end_s - b.start_s);
+        return shorter > 0 && overlap >= shorter * 0.3;
+      })
+    ));
+    if (group) group.push(entry);
+    else groups.push([entry]);
+  }
+  return groups;
+}
+
+function hitRanges(hit) {
+  const ranges = node("dl", undefined, "hit-ranges");
+  for (const [label, range] of [["上传片段", hit.query], ["库内片段", hit.reference]]) {
+    const item = node("div");
+    item.append(node("dt", label), node("dd", span(range)));
+    ranges.append(item);
+  }
+  return ranges;
+}
+
 function renderComparison(report) {
   lookupReport = report;
+  const groups = groupComparisonHits(report.hits);
   const summary = report.scope.episodes ? "已检索 " + report.scope.episodes + " 个参考视频" : "本次检索时参考库为空";
-  const count = report.hit_count > report.hits.length ? "，展示前 " + report.hits.length + " 条" : "";
+  const count = report.hit_count > groups.length ? " · 共 " + report.hit_count + " 条原始证据" : "";
   const empty = report.status === "empty_library" ? "添加参考视频后，可以对本任务重新检索。" : "未发现达到当前阈值的相似片段。";
   const warning = report.warnings?.length ? " · " + report.warnings.join(" ") : "";
-  resultsState(summary + " · " + report.hit_count + " 条待复核片段" + count + warning, report.hits.length ? "" : empty);
+  resultsState(summary + " · " + groups.length + " 条待复核片段" + count + warning, groups.length ? "" : empty);
   const link = el("export");
   link.href = jobURL(activeId) + "/comparison";
   link.download = "查重证据-" + activeId + ".json";
   link.hidden = false;
-  const cards = report.hits.map((hit, index) => {
+  const cards = groups.map(([{ hit, index }, ...alternatives]) => {
     const card = node("article", undefined, "panel hit");
     const left = node("div");
-    const ranges = node("dl", undefined, "hit-ranges");
-    for (const [label, range] of [["上传片段", hit.query], ["库内片段", hit.reference]]) {
-      const group = node("div");
-      group.append(node("dt", label), node("dd", span(range)));
-      ranges.append(group);
-    }
+    const evidence = hit.kinds.map((kind) => kindLabels[kind]);
+    if (hit.query_region) evidence.unshift("子画面 " + hit.query_region.id);
     left.append(
       node("h3", titleOf(hit.reference_video)),
-      node("p", hit.kinds.map((kind) => kindLabels[kind]).join(" · "), "hit-meta"),
-      ranges,
+      node("p", evidence.join(" · "), "hit-meta"),
+      hitRanges(hit),
     );
+    if (alternatives.length) {
+      const details = node("details", undefined, "evidence-note");
+      details.append(node("summary", "另有 " + alternatives.length + " 条重叠证据"));
+      for (const { hit: alternate, index: alternateIndex } of alternatives) {
+        const row = node("div", undefined, "hit-actions");
+        row.append(node("span", "证据 " + alternate.score + " 分"),
+          button("对照播放", () => showMatch(alternate, alternateIndex)));
+        details.append(hitRanges(alternate), row);
+      }
+      left.append(details);
+    }
     const right = node("div", undefined, "hit-actions");
     right.append(node("span", "证据 " + hit.score + " 分", "score"), button("对照播放", () => showMatch(hit, index)));
     card.append(left, right);
@@ -230,6 +260,7 @@ async function openJob(id, updateURL = true) {
 
 function prepareDialog(title, subtitle, single) {
   if (libraryDialog.open) libraryDialog.close();
+  stopReferenceStream();
   mediaRanges = [];
   el("evidence-title").textContent = title;
   el("evidence-subtitle").textContent = subtitle;
@@ -242,11 +273,48 @@ function prepareDialog(title, subtitle, single) {
   el("reference-video").muted = !single;
 }
 
+function stopReferenceStream() {
+  referenceStreamVersion++;
+  referenceStreamFallback = null;
+  referenceHls?.destroy();
+  referenceHls = null;
+}
+
+async function setReferenceMedia(videoId, fileUrl, start = -1) {
+  const version = referenceStreamVersion;
+  const player = players[1];
+  const useFile = () => {
+    if (version !== referenceStreamVersion) return;
+    if (paired) pausePair();
+    stopReferenceStream();
+    player.src = fileUrl;
+  };
+  try {
+    const {hls_url: url} = await request("/v1/library/" + encodeURIComponent(videoId) + "/stream");
+    if (version !== referenceStreamVersion) return;
+    if (url && window.Hls?.isSupported()) {
+      const stream = new window.Hls({startPosition: start});
+      referenceHls = stream;
+      referenceStreamFallback = useFile;
+      stream.on(window.Hls.Events.ERROR, (_, details) => { if (details.fatal) useFile(); });
+      stream.attachMedia(player);
+      stream.loadSource(url);
+    } else if (url && player.canPlayType("application/vnd.apple.mpegurl")) {
+      referenceStreamFallback = useFile;
+      player.src = url;
+    } else {
+      useFile();
+    }
+  } catch {
+    useFile();
+  }
+}
+
 function showReference(item) {
   prepareDialog(titleOf(item), "库内参考视频", true);
   el("reference-range").textContent = "时长 " + time(item.duration_s);
-  players[1].src = "/v1/library/" + item.id + "/media";
   evidenceDialog.showModal();
+  setReferenceMedia(item.id, "/v1/library/" + item.id + "/media");
 }
 
 function showMatch(hit, index) {
@@ -256,7 +324,7 @@ function showMatch(hit, index) {
   const duration = direct ? Math.min(hit.query.end_s - hit.query.start_s,
     (hit.reference.end_s - hit.reference.start_s) / rate) : hit.preview.duration_s;
   prepareDialog(titleOf(hit.reference_video), kinds + " · 证据 " + hit.score + " 分 · 对照 " + duration.toFixed(2) + " 秒", false);
-  el("query-range").textContent = "原始命中 " + span(hit.query);
+  el("query-range").textContent = (hit.query_region ? "子画面 " + hit.query_region.id : "原始命中") + " " + span(hit.query);
   el("reference-range").textContent = "原始命中 " + span(hit.reference);
   const base = jobURL(activeId) + "/matches/" + index + "/";
   const revision = "?revision=" + encodeURIComponent(lookupReport.revision || "");
@@ -269,7 +337,9 @@ function showMatch(hit, index) {
     const sideRate = index ? rate : 1;
     const start = hit[side].start_s;
     const end = Math.min(hit[side].end_s, start + duration * sideRate);
-    players[index].src = hit[side].media_url + "#t=" + start + "," + end;
+    const fileUrl = hit[side].media_url + "#t=" + start + "," + end;
+    if (side === "reference") setReferenceMedia(hit.reference_video.id, fileUrl, start);
+    else players[index].src = fileUrl;
     return {start, end, rate: sideRate, fallback, fallbackDuration: hit.preview.duration_s};
   });
   const notes = [];
@@ -464,6 +534,10 @@ for (const [index, player] of players.entries()) {
   player.onended = updatePairToggle;
   player.onerror = () => {
     if (!evidenceDialog.open || !player.hasAttribute("src")) return;
+    if (index === 1 && referenceStreamFallback) {
+      referenceStreamFallback();
+      return;
+    }
     const range = mediaRanges[index];
     if (range?.fallback) {
       pausePair();
@@ -477,6 +551,7 @@ for (const [index, player] of players.entries()) {
 }
 evidenceDialog.addEventListener("close", () => {
   pausePair();
+  stopReferenceStream();
   mediaRanges = [];
   for (const player of players) { player.removeAttribute("src"); player.load(); }
 });

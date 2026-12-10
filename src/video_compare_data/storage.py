@@ -7,12 +7,33 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+from .hls import remux_episode
 from .utils import sha256_file
 
 
 LOCAL_MEDIA_BUCKET = "@local"
 
+HLS_SCHEMA = """CREATE TABLE IF NOT EXISTS reference_hls_sources (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    source_show_id VARCHAR(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    episode_number VARCHAR(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    hls_url TEXT NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    UNIQUE (source_show_id, episode_number)
+)"""
+
+HLS_ASSET_JOIN = """
+    FROM media_assets a
+    LEFT JOIN video_episodes e ON e.public_id = a.public_id AND e.asset_id = a.id AND a.bucket = '@local'
+    LEFT JOIN video_series s ON s.public_id = e.series_id
+    LEFT JOIN reference_hls_sources h
+        ON h.source_show_id = JSON_UNQUOTE(JSON_EXTRACT(s.metadata, '$.source_id')) COLLATE utf8mb4_bin
+        AND h.episode_number = CONVERT(e.episode USING utf8mb4) COLLATE utf8mb4_bin
+"""
+
 SCHEMA = (
+    HLS_SCHEMA,
     """CREATE TABLE IF NOT EXISTS video_series (
         id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
         public_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
@@ -213,7 +234,19 @@ class RemoteStorage:
 
     def asset(self, public_id: str):
         with closing(self.connect()) as db:
-            return db.execute("SELECT * FROM media_assets WHERE public_id = ?", (public_id,)).fetchone()
+            return db.execute("SELECT a.*, h.hls_url " + HLS_ASSET_JOIN + " WHERE a.public_id = ?", (public_id,)).fetchone()
+
+    def import_reference_streams(self, streams: list[tuple[str, str, str]]) -> dict:
+        with closing(self.connect()) as db, db:
+            db.execute(HLS_SCHEMA)
+            with db.connection.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO reference_hls_sources (source_show_id, episode_number, hls_url)
+                    VALUES (%s, %s, %s) AS incoming ON DUPLICATE KEY UPDATE hls_url = incoming.hls_url
+                    """, streams)
+            matched = db.execute("SELECT COUNT(h.id) AS matched, COUNT(e.id) AS local " + HLS_ASSET_JOIN).fetchone()
+        return {"imported": len(streams), "matched_local_episodes": matched["matched"],
+                "local_episodes_without_stream": matched["local"] - matched["matched"]}
 
     def object_parameters(self, asset):
         parameters = {"Bucket": asset["bucket"], "Key": asset["object_key"]}
@@ -233,7 +266,18 @@ class RemoteStorage:
                     return path
         raise FileNotFoundError("原片不可用或文件已变更")
 
-    def materialize(self, asset, directory: Path):
+    def materialize(self, asset, directory: Path, *, prefer_hls: bool = False):
+        if prefer_hls and (url := asset.get("hls_url")):
+            directory.mkdir(parents=True, exist_ok=True)
+            result = directory / (Path(asset["filename"]).stem + ".mp4")
+            if not result.is_file():
+                temporary = directory / f".{uuid.uuid4().hex}.mp4"
+                try:
+                    remux_episode(url, temporary, timeout_s=60)
+                    temporary.replace(result)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            return result
         local = self.local_asset_path(asset)
         if local is not None:
             return local
@@ -253,11 +297,11 @@ class RemoteStorage:
                 temporary.unlink(missing_ok=True)
         return result
 
-    def materialize_job(self, job: Path, directory: Path | None = None):
+    def materialize_job(self, job: Path, directory: Path | None = None, *, prefer_hls: bool = False):
         asset = self.asset(job.name)
         if asset is None:
             return None
-        return self.materialize(asset, directory if directory is not None else job / "media-cache")
+        return self.materialize(asset, directory if directory is not None else job / "media-cache", prefer_hls=prefer_hls)
 
     def save_job(self, status: dict):
         with closing(self.connect()) as db, db:

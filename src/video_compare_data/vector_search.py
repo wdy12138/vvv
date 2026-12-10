@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from itertools import islice
 from pathlib import Path
 
-from .sscd import SSCDEncoder
+from .sscd import ISC21Encoder, SSCDEncoder
 
 
 MAX_DHASH_DISTANCE = 9
@@ -57,9 +57,17 @@ class MilvusFrameIndex:
         if self.sscd_candidate_score < self.sscd_min_score:
             self.sscd_fallback_score = max(0., self.sscd_candidate_score - SSCD_GEOMETRY_MAX_RELAXATION)
         self.model_path = os.getenv("SSCD_MODEL")
+        self.isc21_model_path = os.getenv("ISC21_MODEL")
+        self.isc21_min_score = float(os.getenv("ISC21_MIN_SCORE", "0.65"))
+        self.isc21_candidate_score = float(os.getenv("ISC21_GEOMETRY_MIN_SCORE", "0.45"))
+        if not 0 < self.isc21_candidate_score < self.isc21_min_score <= 1:
+            raise ValueError("ISC21_GEOMETRY_MIN_SCORE 必须大于 0 且小于 ISC21_MIN_SCORE（最大 1）")
         self.client = None
         self.encoder = None
+        self.isc21_encoder = None
         self.sscd_name = None
+        self.isc21_name = None
+        self.isc21_key = ""
         self.key = ""
         self.binary_key = ""
         self.created_keys = set()
@@ -69,6 +77,8 @@ class MilvusFrameIndex:
         uri = os.getenv("MILVUS_URI")
         if os.getenv("SSCD_MODEL") and not uri:
             raise ValueError("配置 SSCD_MODEL 时需同时配置 MILVUS_URI")
+        if os.getenv("ISC21_MODEL") and not uri:
+            raise ValueError("配置 ISC21_MODEL 时需同时配置 MILVUS_URI")
         if not uri:
             return None
         index = cls(uri, jobs_dir)
@@ -87,6 +97,11 @@ class MilvusFrameIndex:
             self.sscd_name = self.prefix + "_sscd_" + self.encoder.version
             if self.asset_locations:
                 self.sscd_name += "_asset"
+        if self.isc21_model_path and self.isc21_encoder is None:
+            self.isc21_encoder = ISC21Encoder(Path(self.isc21_model_path))
+            self.isc21_name = self.prefix + "_isc21_" + self.isc21_encoder.version
+            if self.asset_locations:
+                self.isc21_name += "_asset"
         client = MilvusClient(
             uri=self.uri, token=os.getenv("MILVUS_TOKEN", ""),
             db_name=os.getenv("MILVUS_DB", "default"), timeout=8,
@@ -94,7 +109,9 @@ class MilvusFrameIndex:
         created = set()
         collections = [(self.binary_name, DataType.BINARY_VECTOR, 64, "HAMMING", self.binary_type)]
         if self.sscd_name:
-            collections.append((self.sscd_name, DataType.FLOAT_VECTOR, 512, "COSINE", "HNSW"))
+            collections.append((self.sscd_name, DataType.FLOAT_VECTOR, self.encoder.dimensions, "COSINE", "HNSW"))
+        if self.isc21_name:
+            collections.append((self.isc21_name, DataType.FLOAT_VECTOR, self.isc21_encoder.dimensions, "COSINE", "HNSW"))
         try:
             for name, vector_type, dimensions, metric, index_type in collections:
                 if not client.has_collection(name, timeout=8):
@@ -126,9 +143,12 @@ class MilvusFrameIndex:
 
         self.binary_key = index_key(None)
         self.key = index_key(self.sscd_name)
+        self.isc21_key = index_key(self.isc21_name) if self.isc21_name else ""
         self.created_keys = {self.binary_key} if self.binary_name in created else set()
         if self.sscd_name in created:
             self.created_keys.add(self.key)
+        if self.isc21_name in created:
+            self.created_keys.add(self.isc21_key)
         self.client = client
         return bool(created)
 
@@ -149,6 +169,8 @@ class MilvusFrameIndex:
         self.add_binary(episode_id, payload, asset_id=asset_id)
         if self.encoder is not None:
             self.add_embeddings(episode_id, filename, payload, asset_id=asset_id)
+        if self.isc21_encoder is not None:
+            self.add_isc21_embeddings(episode_id, filename, payload, asset_id=asset_id)
 
     def add_binary(self, episode_id: str, payload: dict, *, asset_id: int | None = None) -> None:
         frames = payload["frames"]
@@ -156,9 +178,15 @@ class MilvusFrameIndex:
         self._upsert(self.binary_name, episode_id, binary, asset_id)
 
     def add_embeddings(self, episode_id: str, filename: str, payload: dict, *, asset_id: int | None = None) -> int:
+        return self._add_model_embeddings(self.sscd_name, self.encoder, episode_id, filename, payload, asset_id)
+
+    def add_isc21_embeddings(self, episode_id: str, filename: str, payload: dict, *, asset_id: int | None = None) -> int:
+        return self._add_model_embeddings(self.isc21_name, self.isc21_encoder, episode_id, filename, payload, asset_id)
+
+    def _add_model_embeddings(self, collection, encoder, episode_id, filename, payload, asset_id) -> int:
         media = {"resolve_source": self.resolve_source} if self.resolve_source else {}
-        vectors = self.encoder.encode(self.jobs_dir / episode_id, filename, payload["frames"], payload["fps"], **media)
-        return self._upsert(self.sscd_name, episode_id, vectors, asset_id)
+        vectors = encoder.encode(self.jobs_dir / episode_id, filename, payload["frames"], payload["fps"], **media)
+        return self._upsert(collection, episode_id, vectors, asset_id)
 
     def _upsert(self, name, episode_id, vectors, asset_id):
         def rows():
@@ -178,29 +206,65 @@ class MilvusFrameIndex:
             count += len(batch)
         return count
 
-    def find(self, job_id: str, filename: str, payload: dict, *, warnings: list[str] | None = None):
+    def find(self, job_id: str, filename: str, payload: dict, *, warnings: list[str] | None = None,
+             query_embeddings: list | None = None, video_path: Path | None = None,
+             searched_models: list[str] | None = None):
         anchors = defaultdict(lambda: defaultdict(list))
         frames = payload["frames"]
         for field, kind in [("dhash64", "visual"), ("mirror_dhash64", "mirror")]:
             vectors = ((frame["timestamp_s"], value) for frame, value in fingerprint_values(frames, field))
             self._search(self.binary_name, kind, "HAMMING", vectors, job_id, anchors)
-        if self.encoder is not None:
+        for kind, name, encoder in (
+            ("sscd", self.sscd_name, self.encoder),
+            ("isc21", self.isc21_name, self.isc21_encoder),
+        ):
+            if encoder is None:
+                continue
             try:
                 media = {"resolve_source": self.resolve_source} if self.resolve_source else {}
-                vectors = self.encoder.encode(self.jobs_dir / job_id, filename, frames, payload["fps"], query=True, **media)
+                if video_path is not None:
+                    media["video_path"] = video_path
+                vectors = encoder.encode(self.jobs_dir / job_id, filename, frames, payload["fps"], query=True, **media)
                 embeddings = defaultdict(lambda: defaultdict(list))
-                self._search(self.sscd_name, "sscd", "COSINE", vectors, job_id, embeddings,
+                retain = kind == "sscd" and query_embeddings is not None
+                with_vectors = list(vectors) if retain else vectors
+                self._search(name, kind, "COSINE", with_vectors, job_id, embeddings,
                              collect_probes=payload.get("duration_s", float("inf")) <= SSCD_SHORT_QUERY_MAX_SECONDS)
+                if retain:
+                    query_embeddings.extend(with_vectors)
+                if searched_models is not None:
+                    searched_models.append(kind)
                 for episode, by_kind in embeddings.items():
-                    for kind, points in by_kind.items():
-                        anchors[episode][kind].extend(points)
+                    for evidence, points in by_kind.items():
+                        anchors[episode][evidence].extend(points)
             except Exception:
-                logger.exception("SSCD 检索失败")
+                logger.exception("%s 检索失败", kind.upper())
                 if warnings is not None:
-                    warnings.append("SSCD 暂不可用，本次画面匹配使用 dHash。")
+                    if kind == "sscd" and self.isc21_encoder is None:
+                        warnings.append("SSCD 暂不可用，本次画面匹配使用 dHash。")
+                    else:
+                        warnings.append(f"{kind.upper()} 暂不可用，保留其他画面匹配结果。")
         return anchors
 
+    def embedding_window(self, episode_id: str, start: float, end: float) -> list:
+        field = "timestamp_ms" if self.asset_locations else "timestamp_s"
+        scale = 1000 if self.asset_locations else 1
+        lower, upper = ((math.floor(start * scale), math.ceil(end * scale)) if self.asset_locations else (start, end))
+        rows = self.client.query(
+            self.sscd_name,
+            filter=f"episode_id == {json.dumps(episode_id)} and {field} >= {lower!r} and {field} <= {upper!r}",
+            output_fields=[field, "vector"], timeout=5,
+        )
+        return sorted(((row[field] / scale, row["vector"]) for row in rows), key=lambda pair: pair[0])
+
     def _search(self, name, kind, metric, vectors, job_id, anchors, *, collect_probes=False):
+        if kind == "isc21":
+            encoder = self.isc21_encoder
+            minimum, candidate = self.isc21_min_score, self.isc21_candidate_score
+            fallback = max(0., candidate - SSCD_GEOMETRY_MAX_RELAXATION)
+        else:
+            encoder = self.encoder
+            minimum, candidate, fallback = self.sscd_min_score, self.sscd_candidate_score, self.sscd_fallback_score
         if metric == "COSINE":
             params = {"ef": max(64, self.top_k)}
         else:
@@ -221,10 +285,10 @@ class MilvusFrameIndex:
                     if collect_probes and rank < 2 and distance >= .22:
                         row = hit["entity"]
                         reference_s = row["timestamp_ms"] / 1000 if self.asset_locations else row["timestamp_s"]
-                        anchors[row["episode_id"]]["sscd_probe"].append({
+                        anchors[row["episode_id"]][kind + "_probe"].append({
                             "query_s": timestamp, "reference_s": reference_s, "similarity": distance,
                         })
-                    if metric == "COSINE" and distance < self.sscd_fallback_score:
+                    if metric == "COSINE" and distance < fallback:
                         continue
                     if metric == "HAMMING" and distance > MAX_DHASH_DISTANCE:
                         continue
@@ -237,15 +301,15 @@ class MilvusFrameIndex:
                     }
                     if metric == "COSINE":
                         anchor["metric"] = "cosine_distance"
-                        anchor["sample_stride"] = self.encoder.frame_stride
+                        anchor["sample_stride"] = encoder.frame_stride
                     if self.asset_locations:
                         anchor["video_asset_id"] = row["video_asset_id"]
-                    if metric == "COSINE" and self.sscd_candidate_score < self.sscd_min_score:
-                        if distance < self.sscd_candidate_score:
+                    if metric == "COSINE" and candidate < minimum:
+                        if distance < candidate:
                             anchor["geometry_fallback"] = True
-                            anchors[row["episode_id"]]["sscd_fallback"].append(anchor)
+                            anchors[row["episode_id"]][kind + "_fallback"].append(anchor)
                             continue
-                        anchors[row["episode_id"]]["sscd_candidate"].append(anchor)
-                        if distance < self.sscd_min_score:
+                        anchors[row["episode_id"]][kind + "_candidate"].append(anchor)
+                        if distance < minimum:
                             continue
                     anchors[row["episode_id"]][kind].append(anchor)

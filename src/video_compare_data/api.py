@@ -17,12 +17,12 @@ from zipfile import ZIP_STORED, ZipFile
 
 from .catalog import PARAMETERS, clean_metadata, get_series, search_catalog, title_key, update_series
 from .comparison import ReferenceLibrary
-from .config import AnalysisConfig, ServiceConfig, load_config, parse_ocr_region
+from .config import AnalysisConfig, ServiceConfig, load_config
 from .errors import VideoDataError
 from .ffmpeg_service import FFmpegService
+from .hls import hls_input_options
 from .pipeline import VideoAnalysisPipeline
 from .storage import RemoteStorage, StorageConflict
-from .text_search import TextIndex
 from .utils import atomic_write_json, ensure_tool, now_iso, run_command
 from .vector_search import MilvusFrameIndex
 
@@ -49,7 +49,6 @@ def _safe_filename(filename: str | None) -> str:
 def _run_job(
     video_path: Path, output_dir: Path, status_path: Path, job_id: str,
     library: ReferenceLibrary, reference: tuple[str | None, str, dict, str | None, str | None] | None,
-    ocr_region: str | None = None, separate_bgm: bool | None = None, ocr_light_text: bool | None = None,
     *, upload_workspace: tempfile.TemporaryDirectory | None = None,
 ) -> None:
     metadata = {"job_id": job_id, "filename": video_path.name, "kind": "reference" if reference else "query"}
@@ -64,14 +63,7 @@ def _run_job(
     try:
         update({"status": "running", "stage": "extracting"})
         warnings = []
-        analysis = AnalysisConfig.from_env()
-        if ocr_region is not None:
-            analysis.ocr_region = ocr_region or None
-        analysis.asr_auto_bgm = analysis.asr_auto_bgm and reference is not None and separate_bgm is None
-        if separate_bgm is not None:
-            analysis.asr_separate_bgm = separate_bgm
-        if ocr_light_text is not None:
-            analysis.ocr_light_text = ocr_light_text
+        analysis = AnalysisConfig.visual_only_from_env()
         manifest = VideoAnalysisPipeline(analysis).analyze(
             video_path, output_dir, job_id=job_id
         )
@@ -89,21 +81,8 @@ def _run_job(
             except Exception:
                 logger.exception("分集已入库，Milvus 索引等待重试")
                 warnings.append("分集已入库，Milvus 索引等待重试。")
-            try:
-                _, bge_ready = library.sync_text_index(job_id)
-                if not bge_ready:
-                    warnings.append("分集字幕已写入 FTS5，BGE 索引等待重试。")
-            except Exception:
-                logger.exception("分集已入库，文字索引等待重试")
-                warnings.append("分集已入库，文字索引等待重试。")
-            if library.text_index is not None and library.text_index.mysql_index is not None:
-                try:
-                    library.text_index.sync_mysql(job_id)
-                except Exception:
-                    logger.exception("分集已入库，MySQL ngram 索引等待重试")
-                    warnings.append("分集已入库，MySQL ngram 索引等待重试。")
         else:
-            report = library.compare(manifest, job_id)
+            report = library.compare(manifest, job_id, video_path=video_path, visual_only=True)
             warnings.extend(report["warnings"])
             _store_comparison(storage, output_dir, job_id, report)
         update({"status": "completed", "manifest": "output/manifest.json",
@@ -154,7 +133,7 @@ async def _read_cover(upload: UploadFile) -> tuple[bytes, str]:
     raise HTTPException(status_code=422, detail="封面需要是 JPEG、PNG 或 WebP 图片")
 
 
-def _preview_clip(source: Path, cache: Path, start_s: float, frames: int, *,
+def _preview_clip(source: Path | str, cache: Path, start_s: float, frames: int, *,
                   full_video: bool = False, rate: float = 1) -> Path:
     key = hashlib.sha256(f"{source}:{start_s:.3f}:{frames}:{rate}".encode()).hexdigest()[:24]
     cache.mkdir(parents=True, exist_ok=True)
@@ -171,6 +150,7 @@ def _preview_clip(source: Path, cache: Path, start_s: float, frames: int, *,
             speed_filters = ["-af", f"atempo={rate}"]
         run_command([
             ensure_tool(config.ffmpeg_command), "-hide_banner", "-loglevel", "error", "-nostdin",
+            *(hls_input_options() if isinstance(source, str) else []),
             "-ss", f"{start_s:.3f}", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
             "-vf", video_filter, *speed_filters,
             "-t", f"{frames / 25:.3f}", "-frames:v", str(frames),
@@ -196,15 +176,12 @@ def create_app():
     if upload_scratch_dir is not None:
         upload_scratch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     index = MilvusFrameIndex.from_env(service.jobs_dir, asset_locations=storage is not None)
-    text_index = TextIndex.from_env(service.jobs_dir)
-    if text_index is not None:
-        text_index.configure_mysql(storage, os.getenv("TEXT_LEXICAL_MODE", "fts5"))
-    library = ReferenceLibrary(library_path, index, storage=storage, text_index=text_index)
+    library = ReferenceLibrary(library_path, index, storage=storage, prefer_hls=True)
     series_covers = library_path.parent / "series-covers"
     app = FastAPI(
         title="Video Comparison Data Service",
         version="0.1.0",
-        description="FFmpeg + subtitle/ASR + OCR extraction for video-to-video comparison.",
+        description="Visual fingerprinting and video-to-video comparison.",
     )
     web_dir = Path(__file__).with_name("web")
     app.mount("/console-assets", StaticFiles(directory=web_dir), name="console-assets")
@@ -219,9 +196,11 @@ def create_app():
 
     @app.get("/healthz")
     def healthz():
-        analysis = AnalysisConfig.from_env()
+        analysis = AnalysisConfig.visual_only_from_env()
         return {
             "status": "ok",
+            "query_text_defaults": {"ocr": False, "asr": False},
+            "reference_text_defaults": {"ocr": False, "asr": False},
             "asr_backend": analysis.asr_backend,
             "ocr_backend": analysis.ocr_backend,
             "ocr_model": analysis.bailian_ocr_model if analysis.ocr_backend == "bailian" else None,
@@ -229,11 +208,11 @@ def create_app():
             "reference_bgm_auto_configured": analysis.asr_auto_bgm,
             "visual_search_configured": "milvus" if library.vector_index else "sqlite",
             "sscd_configured": bool(index and index.model_path),
-            "text_search_configured": (text_index.lexical_backend + ("+bge" if text_index.encoder else ""))
-            if text_index else "direct",
-            "mysql_ngram_configured": bool(text_index and text_index.mysql_index),
-            "bge_model": text_index.encoder.directory.name if text_index and text_index.encoder else None,
-            "bge_vector_store_configured": "milvus" if text_index and text_index.vector_index else None,
+            "isc21_configured": bool(index and index.isc21_model_path),
+            "text_search_configured": "none",
+            "mysql_ngram_configured": False,
+            "bge_model": None,
+            "bge_vector_store_configured": None,
             "business_storage": "mysql" if storage else "sqlite",
             "media_storage": "s3" if storage else "local",
             "tools": {
@@ -252,15 +231,7 @@ def create_app():
         library_metadata: str = Form("{}", max_length=18000),
         library_cover: UploadFile | None = File(None),
         library_series_id: str | None = Form(None, pattern=r"^[0-9a-f]{32}$"),
-        ocr_region: str | None = Form(None, max_length=100),
-        ocr_light_text: bool | None = Form(None),
-        separate_bgm: bool | None = Form(None),
     ):
-        if ocr_region:
-            try:
-                parse_ocr_region(ocr_region)
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
         title = library_title.strip() if library_title is not None else None
         if title == "":
             raise HTTPException(status_code=422, detail="请填写参考视频标题")
@@ -333,7 +304,7 @@ def create_app():
                 storage.save_job(record)
             background_tasks.add_task(
                 _run_job, video_path, output_dir, status_path, job_id, library, reference,
-                ocr_region, separate_bgm, ocr_light_text, upload_workspace=upload_workspace,
+                upload_workspace=upload_workspace,
             )
         except BaseException:
             if upload_workspace is not None:
@@ -383,12 +354,14 @@ def create_app():
             raise HTTPException(status_code=409, detail="任务尚未完成")
         return _read_json(path)
 
-    def _source_video(root: Path) -> Path:
+    def _source_video(root: Path, directory: Path | None = None) -> Path:
         if storage is not None:
             try:
-                materialized = storage.materialize_job(root)
+                materialized = storage.materialize_job(root, directory, prefer_hls=True)
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="原视频不可用") from exc
+            except OSError as exc:
+                raise HTTPException(status_code=502, detail="无法读取参考分集视频") from exc
             if materialized is not None:
                 return materialized
         path = root / "input" / _completed_manifest(root)["source"]["filename"]
@@ -400,15 +373,18 @@ def create_app():
     def play_media(job_id: str, request: Request):
         root = _job_root(job_id)
         manifest = _completed_manifest(root)
-        if manifest["media"].get("audio_timeline_discontinuity"):
+        asset = storage.asset(job_id) if storage is not None else None
+        if not (asset and asset.get("hls_url")) and manifest["media"].get("audio_timeline_discontinuity"):
             try:
                 playback = _playback_source(root, manifest)
             except VideoDataError as exc:
                 raise HTTPException(status_code=422, detail="无法生成时间轴校准后的播放视频") from exc
             return FileResponse(playback, media_type="video/mp4")
-        return _original_media(root, request)
+        return _original_media(root, request, asset=asset)
 
-    def _playback_source(root: Path, manifest: dict) -> Path:
+    def _playback_source(root: Path, manifest: dict) -> Path | str:
+        if url := _reference_stream(root):
+            return url
         media = manifest["media"]
         if not media.get("audio_timeline_discontinuity"):
             return _source_video(root)
@@ -419,10 +395,21 @@ def create_app():
             _source_video(root), playback, media["video_streams"][0]["codec_name"]
         )
 
-    def _original_media(root: Path, request: Request):
+    def _reference_stream(root: Path) -> str | None:
         asset = storage.asset(root.name) if storage is not None else None
+        return asset.get("hls_url") if asset else None
+
+    def _original_media(root: Path, request: Request, *, asset):
         if asset is None:
             return FileResponse(_source_video(root))
+        if asset.get("hls_url"):
+            scratch = tempfile.TemporaryDirectory(prefix="reference-playback-")
+            try:
+                video = storage.materialize(asset, Path(scratch.name), prefer_hls=True)
+                return FileResponse(video, media_type="video/mp4", background=BackgroundTask(scratch.cleanup))
+            except OSError as exc:
+                scratch.cleanup()
+                raise HTTPException(status_code=502, detail="无法读取参考分集的 M3U8") from exc
         try:
             local = storage.local_asset_path(asset)
         except FileNotFoundError as exc:
@@ -548,14 +535,22 @@ def create_app():
             raise HTTPException(status_code=404, detail="参考视频不存在")
         return _job_root(video_id)
 
+    @app.get("/v1/library/{video_id}/stream")
+    def get_reference_stream(video_id: str):
+        root = _reference_root(video_id)
+        _completed_manifest(root)
+        return {"hls_url": _reference_stream(root)}
+
     @app.get("/v1/library/{video_id}/media")
     def get_reference_media(video_id: str, request: Request, download: bool = False):
         root = _reference_root(video_id)
         manifest = _completed_manifest(root)
         filename = manifest["source"]["filename"]
-        if download:
-            response = _original_media(root, request)
-            response.headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(filename)
+        asset = storage.asset(video_id) if storage is not None else None
+        if download or (asset and asset.get("hls_url")):
+            response = _original_media(root, request, asset=asset)
+            if download:
+                response.headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(filename)
             return response
         media = manifest["media"]
         if media.get("audio_timeline_discontinuity") or (
@@ -577,20 +572,23 @@ def create_app():
         chosen = [episode for episode in series["episodes"] if episode["id"] in ids]
         if len(chosen) != len(ids):
             raise HTTPException(status_code=422, detail="所选分集不属于此短剧")
-        sources = [_source_video(_job_root(episode["id"])) for episode in chosen]
-        if len(sources) == 1:
-            return FileResponse(sources[0], filename=sources[0].name)
-        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as temporary:
-            archive = Path(temporary.name)
+        if not chosen:
+            raise HTTPException(status_code=422, detail="请选择要下载的分集")
+        scratch = tempfile.TemporaryDirectory(prefix="reference-download-")
+        directory = Path(scratch.name)
         try:
+            sources = [_source_video(_job_root(episode["id"]), directory / episode["id"]) for episode in chosen]
+            if len(sources) == 1:
+                return FileResponse(sources[0], filename=sources[0].name, background=BackgroundTask(scratch.cleanup))
+            archive = directory / "episodes.zip"
             with ZipFile(archive, "w", compression=ZIP_STORED) as bundle:
                 for number, source in enumerate(sources, 1):
                     bundle.write(source, arcname=f"{number:03d}_{source.name}")
         except Exception:
-            archive.unlink(missing_ok=True)
+            scratch.cleanup()
             raise
         return FileResponse(archive, filename=f"{_safe_filename(series['title'])}.zip",
-                            background=BackgroundTask(archive.unlink, missing_ok=True))
+                            background=BackgroundTask(scratch.cleanup))
 
     @app.get("/v1/library/{video_id}/preview")
     def get_reference_preview(video_id: str):
@@ -598,7 +596,8 @@ def create_app():
         media = _completed_manifest(root)["media"]
         frames = int(min(60, media["duration_s"]) * 25)
         try:
-            return FileResponse(_preview_clip(_source_video(root), root / "previews", 0, max(1, frames)), media_type="video/mp4")
+            source = _reference_stream(root) or _source_video(root)
+            return FileResponse(_preview_clip(source, root / "previews", 0, max(1, frames)), media_type="video/mp4")
         except VideoDataError as exc:
             raise HTTPException(status_code=422, detail="视频预览生成失败") from exc
 
@@ -621,7 +620,13 @@ def create_app():
         root = _job_root(job_id)
         if _job_status(root).get("kind") == "reference":
             raise HTTPException(status_code=409, detail="请上传待检视频发起查重")
-        report = library.compare(_completed_manifest(root), job_id)
+        manifest = _completed_manifest(root)
+        with tempfile.TemporaryDirectory(prefix="video-compare-source-") as scratch:
+            try:
+                video_path = _source_video(root, Path(scratch))
+            except HTTPException:
+                video_path = None
+            report = library.compare(manifest, job_id, video_path=video_path, visual_only=True)
         _store_comparison(storage, root / "output", job_id, report)
         return report
 

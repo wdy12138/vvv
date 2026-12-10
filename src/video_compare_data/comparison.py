@@ -3,20 +3,30 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import sqlite3
 import tempfile
 from uuid import uuid4
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
 from difflib import SequenceMatcher
+from functools import partial
 from pathlib import Path
 from statistics import median
 from threading import Lock
 
 from .catalog import initialize_catalog, update_series, upsert_series
+from .config import AnalysisConfig
+from .errors import VideoDataError
+from .ffmpeg_service import FFmpegService
+from .local_alignment import ALIGNMENT_MARGIN_S, MAX_ALIGNMENT_WINDOWS, AlignmentWindow, LocalAlignment, weak_windows
 from .utils import normalize_text, now_iso
-from .vector_search import MAX_DHASH_DISTANCE, SSCD_GEOMETRY_MAX_RELAXATION, MilvusFrameIndex, fingerprint_values
+from .vector_search import (
+    MAX_DHASH_DISTANCE, SSCD_GEOMETRY_MAX_RELAXATION, SSCD_SHORT_QUERY_MAX_SECONDS, MilvusFrameIndex,
+    fingerprint_values,
+)
 from .visual_geometry import SHORT_MATCH_STEP, CropVerifier, open_video
+from .video_panels import VideoPanels, detect_video_panels
 
 
 logger = logging.getLogger(__name__)
@@ -39,17 +49,21 @@ def features(manifest: dict) -> dict:
 
 
 class ReferenceLibrary:
-    def __init__(self, path: Path, vector_index: MilvusFrameIndex | None = None, *, storage=None, text_index=None):
+    def __init__(self, path: Path, vector_index: MilvusFrameIndex | None = None, *, storage=None, text_index=None,
+                 prefer_hls: bool = False):
         self.path = path
         self.vector_index = vector_index
         self.index_lock = Lock()
         self.text_index = text_index
         self.text_lock = Lock()
         self.storage = storage
+        self.local_alignment_mode = os.getenv("SSCD_LOCAL_ALIGNMENT", "off")
+        if self.local_alignment_mode not in {"off", "boundary", "weak"}:
+            raise ValueError("SSCD_LOCAL_ALIGNMENT 应为 off、boundary 或 weak")
         if storage is not None:
             storage.initialize()
             if vector_index is not None:
-                vector_index.resolve_source = storage.materialize_job
+                vector_index.resolve_source = partial(storage.materialize_job, prefer_hls=True) if prefer_hls else storage.materialize_job
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
@@ -128,9 +142,11 @@ class ReferenceLibrary:
         index = self.vector_index
         with self.index_lock:
             created = index.initialize()
-            targets = [(index.binary_key, False)]
+            targets = [(index.binary_key, None)]
             if include_embeddings and index.sscd_name:
-                targets.append((index.key, True))
+                targets.append((index.key, index.add_embeddings))
+            if include_embeddings and isinstance(getattr(index, "isc21_name", None), str):
+                targets.append((index.isc21_key, index.add_isc21_embeddings))
             updated = set()
             with closing(self.connect()) as reader, closing(self.connect()) as writer:
                 if created or rebuild:
@@ -146,13 +162,13 @@ class ReferenceLibrary:
                 """
                 if episode_id:
                     sql += " AND r.id = ?"
-                for key, embeddings in targets:
+                for key, add_embeddings in targets:
                     args = (key, episode_id) if episode_id else (key,)
                     for row in reader.execute(sql, args):
                         asset = {"asset_id": row["asset_id"]} if self.storage else {}
                         payload = json.loads(row["features"])
-                        if embeddings:
-                            if not index.add_embeddings(row["id"], row["filename"], payload, **asset) and payload["frames"]:
+                        if add_embeddings is not None:
+                            if not add_embeddings(row["id"], row["filename"], payload, **asset) and payload["frames"]:
                                 continue
                         else:
                             index.add_binary(row["id"], payload, **asset)
@@ -194,30 +210,116 @@ class ReferenceLibrary:
                     semantic_ready = False
         return updated, semantic_ready
 
-    def compare(self, manifest: dict, job_id: str, *, audit_lexical: bool = False) -> dict:
+    def compare(self, manifest: dict, job_id: str, *, audit_lexical: bool = False,
+                video_path: Path | None = None, visual_only: bool = False) -> dict:
         query = features(manifest)
         filename = manifest["source"]["filename"]
-        if self.text_index is not None:
+        if visual_only:
+            query["text"] = []
+        elif self.text_index is not None:
             query["text"] = self.text_index.recover_subtitles(job_id, query["text"])
-        candidates = None
+        if video_path is not None and query["frames"] and not audit_lexical:
+            try:
+                panels = detect_video_panels(video_path, query["duration_s"])
+                if panels is not None:
+                    return self._compare_panels(query, job_id, filename, video_path, panels)
+            except ImportError:
+                pass
+            except (OSError, VideoDataError):
+                logger.warning("拼屏分窗失败，继续整帧查重 job=%s", job_id, exc_info=True)
+                report = self._compare_query(query, job_id, filename)
+                report["warnings"].append("无法按子画面查重，本次已使用整帧检索。")
+                return report
+        return self._compare_query(query, job_id, filename, audit_lexical=audit_lexical)
+
+    def _compare_panels(self, query, job_id, filename, video_path: Path, panels: VideoPanels) -> dict:
+        ffmpeg = FFmpegService(AnalysisConfig.from_env())
+        regions = [
+            {"id": i, "x": x, "y": y, "width": width, "height": height,
+             "frame_width": panels.width, "frame_height": panels.height}
+            for i, (x, y, width, height) in enumerate(panels.regions, 1)
+        ]
+        hits = []
         warnings = []
+        searched_models = []
+        report = None
+        index_ready = False
+        with tempfile.TemporaryDirectory(prefix="video-panels-") as scratch:
+            workspace = Path(scratch)
+            clips = ffmpeg.crop_panels(video_path, workspace, panels.regions)
+            for region, clip in zip(regions, clips):
+                try:
+                    frames, _ = ffmpeg.extract_analysis_frames(
+                        clip, workspace / clip.stem, visual_fps=query["fps"],
+                    )
+                    if not frames:
+                        raise VideoDataError("子画面未抽到视频帧")
+                    panel_query = query | {"frames": frames, "text": [], "sha256": ""}
+                    report = self._compare_query(panel_query, job_id, filename, video_path=clip, index_ready=index_ready)
+                except (OSError, VideoDataError):
+                    logger.warning("子画面 %s 检索失败 job=%s", region["id"], job_id, exc_info=True)
+                    warnings.append(f"子画面 {region['id']} 检索失败。")
+                    continue
+                index_ready |= report["visual_backend"] == "milvus"
+                panel_hits = _panel_hits(report["hits"])
+                regions[region["id"] - 1] = region | {"hit_count": len(panel_hits)}
+                warnings.extend(report["warnings"])
+                searched_models.extend(report.get("visual_models", []))
+                hits.extend(hit | {"query_region": region} for hit in panel_hits)
+        if not hits or query["text"]:
+            full = self._compare_query(query, job_id, filename, index_ready=index_ready)
+            if not hits:
+                hits = full["hits"]
+            else:
+                hits.extend(hit for hit in full["hits"] if "text" in hit["kinds"] and not any(
+                    other["reference_video"]["id"] == hit["reference_video"]["id"] and _overlap(hit, other)
+                    for other in hits if "query_region" in other
+                ))
+            report = full
+        assert report is not None
+        hits.sort(key=lambda hit: (-hit["score"], hit["query"]["start_s"], hit["reference_video"]["id"]))
+        report["query_regions"] = regions
+        report["warnings"] = list(dict.fromkeys(warnings + report["warnings"]))
+        report["visual_models"] = list(dict.fromkeys(searched_models + report.get("visual_models", [])))
+        report["hit_count"] = len(hits)
+        report["hits"] = hits[:100]
+        return report
+
+    def _compare_query(self, query: dict, job_id: str, filename: str, *, audit_lexical: bool = False,
+                       video_path: Path | None = None, index_ready: bool = False) -> dict:
+        candidates = None
+        query_embeddings = [] if (
+            video_path is None and self.local_alignment_mode != "off"
+            and query["duration_s"] <= SSCD_SHORT_QUERY_MAX_SECONDS
+        ) else None
+        media = {"video_path": video_path} if video_path is not None else {}
+        warnings = []
+        searched_models: list[str] = []
         text_audit = {} if audit_lexical else None
         if audit_lexical and (self.text_index is None or self.text_index.mysql_index is None):
             raise ValueError("对比字面检索需要配置 SQLite FTS5 与 MySQL ngram")
         if self.vector_index is not None and query["frames"]:
             try:
-                self.sync_index(include_embeddings=False)
-                candidates = self.vector_index.find(job_id, filename, query, warnings=warnings)
+                if not index_ready:
+                    self.sync_index(include_embeddings=False)
+                alignment = {"query_embeddings": query_embeddings} if query_embeddings is not None else {}
+                candidates = self.vector_index.find(
+                    job_id, filename, query, warnings=warnings, searched_models=searched_models, **alignment, **media,
+                )
             except Exception:
                 logger.exception("Milvus 检索失败，回退到本地 dHash")
                 warnings.append("Milvus 或 SSCD 暂不可用，本次已使用本地 dHash 比对。")
-            if candidates is not None:
+        descriptor_kinds = ("sscd", "isc21") if "isc21" in searched_models else ("sscd",)
+        if candidates is not None:
+            for kind in descriptor_kinds:
                 try:
-                    for ref, points in self._verify_crop_candidates(job_id, filename, query, candidates).items():
-                        candidates[ref].setdefault("sscd", []).extend(points)
+                    for ref, points in self._verify_crop_candidates(
+                        job_id, filename, query, candidates, kind=kind, **media,
+                    ).items():
+                        candidates[ref].setdefault(kind, []).extend(points)
                 except Exception:
-                    logger.exception("画面几何验证不可用")
-                    warnings.append("画面几何验证不可用，保留原有召回结果。")
+                    logger.exception("%s 画面几何验证不可用", kind)
+                    warnings.append(f"{kind.upper()} 画面几何验证不可用，保留召回结果。")
         text_candidates = None
         text_backend = "direct" if query["text"] else "none"
         if self.text_index is not None and query["text"]:
@@ -274,14 +376,18 @@ class ReferenceLibrary:
                     shadow_hits.extend(compare_reference(query, reference, descriptor, anchors=anchors,
                                                         text_groups=shadow_groups.get(row["id"], [])))
         if candidates is not None and (not hits or (audit_lexical and not shadow_hits)):
-            try:
-                verified = self._verify_crop_candidates(job_id, filename, query, candidates, adaptive=True)
-            except Exception:
-                logger.exception("画面几何兜底验证不可用")
-                warnings.append("画面几何兜底验证不可用。")
-                verified = {}
-            if verified:
-                fallback_hits = []
+            fallback_hits = []
+            for kind in descriptor_kinds:
+                try:
+                    verified = self._verify_crop_candidates(
+                        job_id, filename, query, candidates, kind=kind, adaptive=True, **media,
+                    )
+                except Exception:
+                    logger.exception("%s 画面几何兜底验证不可用", kind)
+                    warnings.append(f"{kind.upper()} 画面几何兜底验证不可用。")
+                    continue
+                if not verified:
+                    continue
                 with closing(self.connect()) as db:
                     for ref, points in verified.items():
                         row = db.execute(
@@ -293,14 +399,22 @@ class ReferenceLibrary:
                                          "fps": row["sampling_fps"]}
                             descriptor = {key: row[key] for key in ("id", "title", "episode")}
                             fallback_hits.extend(compare_reference(query, reference, descriptor,
-                                                                   anchors={"sscd": points}, text_groups=[]))
-                if not hits:
-                    hits = fallback_hits
-                if audit_lexical and not shadow_hits:
-                    shadow_hits = fallback_hits
+                                                                   anchors={kind: points}, text_groups=[]))
+            if not hits:
+                hits = fallback_hits
+            if audit_lexical and not shadow_hits:
+                shadow_hits = fallback_hits
         if candidates is not None:
+            if query_embeddings:
+                try:
+                    hits = self._align_local_candidates(query, candidates, hits, query_embeddings)
+                    if audit_lexical:
+                        shadow_hits = self._align_local_candidates(query, candidates, shadow_hits, query_embeddings)
+                except Exception:
+                    logger.exception("局部时间对齐不可用")
+                    warnings.append("局部时间对齐不可用，保留原有匹配。")
             try:
-                supplementary = self._supplement_short_matches(job_id, filename, query, candidates, hits)
+                supplementary = self._supplement_short_matches(job_id, filename, query, candidates, hits, **media)
             except Exception:
                 logger.exception("短片段几何验证不可用")
                 warnings.append("短片段几何验证不可用。")
@@ -309,6 +423,8 @@ class ReferenceLibrary:
                 if audit_lexical and shadow_hits is not hits:
                     shadow_hits.extend(supplementary)
 
+        for hit in hits + shadow_hits:
+            hit.pop("pre_alignment_coverage", None)
         hits = _deduplicate_comparison_hits(hits)
         report = {
             "schema_version": "1.0",
@@ -319,6 +435,7 @@ class ReferenceLibrary:
             "hit_count": len(hits),
             "hits": hits[:100],
             "visual_backend": "milvus" if candidates is not None else "sqlite",
+            "visual_models": searched_models,
             "text_backend": text_backend,
             "bge_vector_store": "milvus" if text_backend.endswith("+bge") else None,
             "warnings": warnings,
@@ -328,25 +445,80 @@ class ReferenceLibrary:
                                                     _deduplicate_comparison_hits(shadow_hits))
         return report
 
-    def _verify_crop_candidates(self, job_id, filename, query, candidates, *, adaptive: bool = False):
+    def _align_local_candidates(self, query, candidates, hits, embeddings):
         index = self.vector_index
+        step = index.encoder.frame_stride / query["fps"]
+        alignment = LocalAlignment(embeddings, step, index.embedding_window)
+        minimum = max(.30, index.sscd_candidate_score - .06)
+        visual_hits = [hit for hit in hits if hit["anchors"] and
+                       set(hit["kinds"]) & {"sscd", "visual", "mirror"} and "identical" not in hit["kinds"]]
+        visual_hits.sort(key=lambda hit: (-hit["score"], hit["query"]["start_s"]))
+        weak = weak_windows(candidates, hits, query["duration_s"], minimum) if self.local_alignment_mode == "weak" else []
+        episode_ids = {hit["reference_video"]["id"] for hit in visual_hits[:MAX_ALIGNMENT_WINDOWS]}
+        episode_ids.update(window.episode_id for window in weak)
+        if not episode_ids:
+            return hits
+        slots = ",".join("?" for _ in episode_ids)
+        with closing(self.connect()) as db:
+            episodes = {row["id"]: row for row in db.execute(
+                f"SELECT id, title, episode, duration_s, sampling_fps FROM reference_video WHERE id IN ({slots})",
+                tuple(sorted(episode_ids)),
+            )}
+
+        refined = {}
+        for hit in visual_hits[:MAX_ALIGNMENT_WINDOWS]:
+            ref = hit["reference_video"]["id"]
+            rate = hit.get("reference_rate", 1.0)
+            offset = median(point["reference_s"] - rate * point["query_s"] for point in hit["anchors"])
+            span = hit["query"]
+            window = AlignmentWindow(ref, max(0, span["start_s"] - ALIGNMENT_MARGIN_S),
+                                     min(query["duration_s"], span["end_s"] + ALIGNMENT_MARGIN_S), rate, offset)
+            reference = episodes.get(ref)
+            if reference is None:
+                continue
+            reference_step = index.encoder.frame_stride / reference["sampling_fps"]
+            path = alignment.align(window, reference_step, minimum)
+            adjusted = _alignment_hit(hit, path, window, query["duration_s"], reference, step, reference_step,
+                                      index.sscd_candidate_score)
+            if adjusted is not None and _overlap(hit, adjusted, minimum=.5):
+                refined[id(hit)] = adjusted
+        results = [refined.get(id(hit), hit) for hit in hits]
+        for window in weak:
+            if window.episode_id not in episodes:
+                continue
+            reference = episodes[window.episode_id]
+            reference_step = index.encoder.frame_stride / reference["sampling_fps"]
+            path = alignment.align(window, reference_step, minimum)
+            extra = _alignment_hit(None, path, window, query["duration_s"], reference, step, reference_step,
+                                   index.sscd_candidate_score)
+            if extra is not None and not any(
+                hit["reference_video"]["id"] == window.episode_id and _overlap(hit, extra, minimum=.5)
+                for hit in results
+            ):
+                results.append(extra)
+        return results
+
+    def _verify_crop_candidates(self, job_id, filename, query, candidates, *, adaptive: bool = False,
+                                video_path: Path | None = None, kind: str = "sscd"):
+        index = self.vector_index
+        threshold = index.isc21_candidate_score if kind == "isc21" else index.sscd_candidate_score
         tracks = []
         for ref, by_kind in candidates.items():
-            loose = by_kind.get("sscd_candidate", [])
+            loose = by_kind.get(kind + "_candidate", [])
             if not loose:
                 continue
             stride = loose[0].get("sample_stride", 1)
             step = stride / query["fps"]
-            strong = _timed_chains(by_kind.get("sscd", []), step, stagger_unit_rate=True)
+            strong = _timed_chains(by_kind.get(kind, []), step, stagger_unit_rate=True)
             if strong and strong[0][0][-1]["query_s"] - strong[0][0][0]["query_s"] + step >= .75 * query["duration_s"]:
                 continue
             adaptive_distance = None
             if adaptive:
-                weak = by_kind.get("sscd_fallback", [])
+                weak = by_kind.get(kind + "_fallback", [])
                 if not weak or len({point["query_s"] for point in loose}) < 2:
                     continue
                 loose = loose + weak
-                adaptive_distance = round(1 - index.sscd_candidate_score, 4)
+                adaptive_distance = round(1 - threshold, 4)
             coarse = _timed_chains(loose, step, stagger_unit_rate=True, adaptive_distance=adaptive_distance)
             if coarse:
                 chain, rate = coarse[0]
@@ -357,7 +529,7 @@ class ReferenceLibrary:
 
         with tempfile.TemporaryDirectory(prefix="crop-verify-") as temporary:
             workspace = Path(temporary)
-            query_path = self._comparison_source(job_id, filename, workspace / "query")
+            query_path = video_path or self._comparison_source(job_id, filename, workspace / "query")
             if query_path is None:
                 return verified_by_ref
             with open_video(query_path) as query_video, closing(self.connect()) as db:
@@ -392,39 +564,38 @@ class ReferenceLibrary:
             return local
         return index.resolve_source(root, directory) if index.resolve_source else None
 
-    def _supplement_short_matches(self, job_id, filename, query, candidates, existing_hits):
-        covered = [hit["query"] for hit in existing_hits
-                   if "identical" in hit["kinds"] or (abs(hit.get("reference_rate", 1) - 1) <= .1 and
-                       ("sscd" in hit["kinds"] or (hit["anchors"] and median(p["distance"] for p in hit["anchors"]) <= 3)))]
+    def _supplement_short_matches(self, job_id, filename, query, candidates, existing_hits, *, video_path: Path | None = None):
+        covered = [span for hit in existing_hits if (span := _short_match_coverage(hit)) is not None]
 
         def accounted_for(seconds):
             return any(span["start_s"] <= seconds < span["end_s"] for span in covered)
 
         candidates_by_second = defaultdict(dict)
         for ref, by_kind in candidates.items():
-            for point in by_kind.get("sscd_probe", []):
-                seconds = point["query_s"] + SHORT_MATCH_STEP / 2
-                if accounted_for(seconds):
-                    continue
-                bucket = candidates_by_second[int(seconds)]
-                previous = bucket.get(ref)
-                if previous is None or previous["similarity"] < point["similarity"]:
-                    bucket[ref] = point
-        shortlist = [item for bucket in candidates_by_second.values()
-                     for item in sorted(bucket.items(), key=lambda item: -item[1]["similarity"])[:2]]
+            for kind in ("sscd", "isc21"):
+                for point in by_kind.get(kind + "_probe", []):
+                    seconds = point["query_s"] + SHORT_MATCH_STEP / 2
+                    if accounted_for(seconds):
+                        continue
+                    bucket = candidates_by_second[kind, int(seconds)]
+                    previous = bucket.get(ref)
+                    if previous is None or previous["similarity"] < point["similarity"]:
+                        bucket[ref] = point
+        shortlist = [(kind, ref, point) for (kind, _), bucket in candidates_by_second.items()
+                     for ref, point in sorted(bucket.items(), key=lambda item: -item[1]["similarity"])[:2]]
         if not shortlist:
             return []
 
         hits = []
         with tempfile.TemporaryDirectory(prefix="short-verify-") as temporary, ExitStack() as stack:
             workspace = Path(temporary)
-            query_path = self._comparison_source(job_id, filename, workspace / "query")
+            query_path = video_path or self._comparison_source(job_id, filename, workspace / "query")
             if query_path is None:
                 return []
             verifier = CropVerifier(stack.enter_context(open_video(query_path)))
             db = stack.enter_context(closing(self.connect()))
             opened = {}
-            for ref, point in sorted(shortlist, key=lambda item: -item[1]["similarity"]):
+            for kind, ref, point in sorted(shortlist, key=lambda item: -item[2]["similarity"]):
                 if accounted_for(point["query_s"] + SHORT_MATCH_STEP / 2):
                     continue
                 if ref not in opened:
@@ -448,7 +619,7 @@ class ReferenceLibrary:
                     frame["sample_stride"] = query["fps"] * SHORT_MATCH_STEP
                 reference = {"sha256": row["source_hash"], "duration_s": row["duration_s"], "fps": row["sampling_fps"]}
                 descriptor = {key: row[key] for key in ("id", "title", "episode")}
-                matches = compare_reference(query, reference, descriptor, anchors={"sscd": points}, text_groups=[])
+                matches = compare_reference(query, reference, descriptor, anchors={kind: points}, text_groups=[])
                 if matches:
                     match = matches[0]
                     match["score"] = _score_short_match(match["score"], match["anchor_count"])
@@ -666,6 +837,62 @@ def _span(start: float, end: float, duration: float) -> dict:
     return {"start_s": round(max(0, start), 3), "end_s": round(min(end, duration), 3)}
 
 
+def _short_match_coverage(hit):
+    if "pre_alignment_coverage" in hit:
+        return hit["pre_alignment_coverage"]
+    if hit.get("local_alignment") == "weak":
+        return None
+    if "identical" in hit["kinds"] or (abs(hit.get("reference_rate", 1) - 1) <= .1 and
+            ({"sscd", "isc21"} & set(hit["kinds"]) or
+             (hit["anchors"] and median(p["distance"] for p in hit["anchors"]) <= 3))):
+        return hit["query"]
+    return None
+
+
+def _panel_hits(hits):
+    strong = [hit for hit in hits if hit["anchor_count"] >= 6 and _short_match_coverage(hit) is not None]
+    return [
+        hit for hit in hits if not (
+            set(hit["kinds"]) <= {"visual", "mirror"} and hit["anchors"]
+            and median(point["distance"] for point in hit["anchors"]) > 3
+            and any(candidate["reference_video"]["id"] != hit["reference_video"]["id"]
+                    and candidate["score"] > hit["score"]
+                    and candidate["query"]["start_s"] <= hit["query"]["start_s"]
+                    and candidate["query"]["end_s"] >= hit["query"]["end_s"] for candidate in strong)
+        )
+    ]
+
+
+def _alignment_hit(hit, path, window, query_duration, reference, step, reference_step, minimum):
+    if not path or 1 - median(point["distance"] for point in path) < minimum:
+        return None
+    start, end = path[0], path[-1]
+    query_span = _span(start["query_s"], end["query_s"] + step, query_duration)
+    reference_span = _span(start["reference_s"], end["reference_s"] + reference_step, reference["duration_s"])
+    if (hit is None and query_span["end_s"] - query_span["start_s"] < 2.0) or (
+        hit is not None and abs(median(point["reference_s"] - point["query_s"] * window.rate for point in path)
+                                - window.offset) > .65 * max(step * window.rate, reference_step)
+    ):
+        return None
+    if hit is None:
+        result = {
+            "reference_video": {key: reference[key] for key in ("id", "title", "episode")},
+            "score": min(84, round(82 + min(len(path), 12) - median(point["distance"] for point in path) * 36)),
+            "kinds": ["sscd"], "pairs": [], "local_alignment": "weak",
+        }
+    else:
+        result = hit | {"local_alignment": "boundary", "pre_alignment_coverage": _short_match_coverage(hit)}
+    frames = math.floor(25 * min(60, query_span["end_s"] - query_span["start_s"],
+                                 (reference_span["end_s"] - reference_span["start_s"]) / window.rate) + 1e-7)
+    if frames <= 0:
+        return None
+    return result | {
+        "query": query_span, "reference": reference_span, "reference_rate": window.rate,
+        "anchors": path[:30], "anchor_count": len(path),
+        "preview": {"duration_s": frames / 25, "frame_count": frames, "fps": 25},
+    }
+
+
 def _overlap(a: dict, b: dict, *, minimum: float = .3) -> bool:
     return all(
         min(a[side]["end_s"], b[side]["end_s"]) - max(a[side]["start_s"], b[side]["start_s"])
@@ -683,7 +910,12 @@ def _deduplicate_comparison_hits(hits: list[dict]) -> list[dict]:
     for hit in sorted(hits, key=hit_order):
         ref = hit["reference_video"]["id"]
         # Independent verification passes can return a tighter window inside the same match.
-        if any(_overlap(hit, existing, minimum=.8) for existing in by_reference[ref]):
+        existing = next((other for other in by_reference[ref] if _overlap(hit, other, minimum=.8)), None)
+        if existing is not None:
+            existing_kinds = existing.get("kinds", [])
+            hit_kinds = hit.get("kinds", [])
+            if {"sscd", "isc21"} <= (set(existing_kinds) | set(hit_kinds)):
+                existing["kinds"] = list(dict.fromkeys(existing_kinds + hit_kinds))
             continue
         by_reference[ref].append(hit)
         unique.append(hit)
@@ -708,13 +940,14 @@ def compare_reference(
         step = max(1 / query["fps"], 1 / reference["fps"])
         chains = []
         for kind, points in anchors.items():
-            if kind in ("sscd_candidate", "sscd_fallback", "sscd_probe"):
+            if kind.endswith(("_candidate", "_fallback", "_probe")):
                 continue
             stride = points[0].get("sample_stride", 1) if points else 1
+            neural = kind in {"sscd", "isc21"}
             chains.extend((kind, chain, rate, stride) for chain, rate in _timed_chains(
-                points, step * stride, stagger_unit_rate=kind == "sscd",
+                points, step * stride, stagger_unit_rate=neural,
             ))
-            if kind == "sscd":
+            if neural:
                 verified = [point for point in points if point.get("geometry_inliers")]
                 chains.extend((kind, chain, rate, stride) for chain, rate in _timed_chains(
                     verified, step * stride, geometry=True,
@@ -723,7 +956,7 @@ def compare_reference(
         query_interval = stride / query["fps"]
         reference_interval = rate * query_interval if rate != 1 else stride / reference["fps"]
         distance = median(point["distance"] for point in chain)
-        penalty = distance * 36 if kind == "sscd" else distance
+        penalty = distance * 36 if kind in {"sscd", "isc21"} else distance
         matches.append({
             "query": _span(chain[0]["query_s"], chain[-1]["query_s"] + query_interval, query["duration_s"]),
             "reference": _span(chain[0]["reference_s"], chain[-1]["reference_s"] + reference_interval,
@@ -753,6 +986,8 @@ def compare_reference(
     for hit in sorted(matches, key=lambda item: -item["score"]):
         existing = next((item for item in unique if _overlap(item, hit)), None)
         if existing is not None:
+            if {"sscd", "isc21"} & set(existing["kinds"]) and {"sscd", "isc21"} & set(hit["kinds"]):
+                existing["kinds"] = list(dict.fromkeys(existing["kinds"] + hit["kinds"]))
             if hit["pairs"] and not existing["pairs"]:
                 existing["pairs"] = hit["pairs"]
                 existing["kinds"] += ["text"] if "text" not in existing["kinds"] else []
