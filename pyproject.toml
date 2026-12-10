@@ -19,6 +19,7 @@ api = [
 dev = ["pytest>=8,<10", "httpx>=0.28,<1"]
 milvus = ["pymilvus>=2.6,<2.7"]
 sscd = ["torch>=2.6,<3", "Pillow>=10,<13"]
+visual-geometry = ["opencv-python-headless>=4.11,<5"]
 storage = ["boto3>=1.35,<2", "PyMySQL[rsa]>=1.1,<2"]
 bge = ["torch>=2.6,<3", "transformers>=4.55,<5", "numpy>=1.26,<3", "opencc-python-reimplemented>=0.1.7,<0.2"]
 media-enhance = ["opencv-python-headless>=4.11,<5", "sherpa-onnx>=1.12.40,<3"]

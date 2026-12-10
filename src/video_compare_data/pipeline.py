@@ -6,6 +6,8 @@ import tempfile
 import time
 import uuid
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 
 from . import __version__
@@ -145,8 +147,6 @@ class VideoAnalysisPipeline:
         started_at = now_iso()
         total_started = time.perf_counter()
         timings: dict[str, float] = {}
-        warnings: list[str] = []
-
         ffmpeg = FFmpegService(self.config)
         stage = time.perf_counter()
         media = ffmpeg.probe(video_path)
@@ -155,117 +155,38 @@ class VideoAnalysisPipeline:
             raise ValueError("input file has no video stream")
         duration_s = float(media.get("duration_s") or 0.0)
 
-        stage = time.perf_counter()
-        source_sha256 = sha256_file(video_path)
-        timings["source_hash_s"] = round(time.perf_counter() - stage, 3)
-
-        stage = time.perf_counter()
-        subtitle_segments: list[dict] = []
-        subtitle_artifacts: list[Path] = []
-        if self.config.extract_embedded_subtitles and media.get("subtitle_streams"):
-            subtitle_segments, subtitle_artifacts, subtitle_warnings = ffmpeg.extract_embedded_subtitles(
-                video_path, media, output_dir / "subtitles"
+        ocr_interval = self.config.ocr_scan_interval_s if self.config.ocr_region else self.config.ocr_interval_s
+        sample_rate = media["audio_streams"][0]["sample_rate"] if media["audio_streams"] else None
+        audio_discontinuity = None
+        audio_timing_warning = None
+        audio_timings: dict[str, float] = {}
+        visual_timings: dict[str, float] = {}
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            audio = executor.submit(
+                copy_context().run, self._analyze_audio, ffmpeg, video_path, output_dir, media, audio_timings,
             )
-            warnings.extend(subtitle_warnings)
-        timings["subtitles_s"] = round(time.perf_counter() - stage, 3)
-
-        stage = time.perf_counter()
-        audio_path = ffmpeg.extract_audio(video_path, output_dir / "audio" / "mono_16k.wav")
-        if audio_path is None and media.get("audio_streams"):
-            warnings.append("audio stream was reported but could not be extracted")
-        if audio_path and media["audio_streams"]:
-            sample_rate = media["audio_streams"][0]["sample_rate"]
+            visual = executor.submit(
+                copy_context().run, self._analyze_visual, ffmpeg, video_path, frames_dir, ocr_interval, visual_timings,
+            )
+            stage = time.perf_counter()
+            source_sha256 = sha256_file(video_path)
+            timings["source_hash_s"] = round(time.perf_counter() - stage, 3)
             if sample_rate:
+                stage = time.perf_counter()
                 try:
-                    media["audio_timeline_discontinuity"] = ffmpeg.has_audio_timestamp_discontinuity(
-                        video_path, sample_rate
-                    )
+                    audio_discontinuity = ffmpeg.has_audio_timestamp_discontinuity(video_path, sample_rate)
                 except (VideoDataError, ValueError) as exc:
-                    warnings.append(f"audio timeline could not be checked: {exc}")
-        timings["audio_extract_s"] = round(time.perf_counter() - stage, 3)
-
-        stage = time.perf_counter()
-        visual_frame_paths = ffmpeg.extract_frames(
-            video_path,
-            frames_dir / "visual",
-            fps=self.config.visual_fps,
-            prefix="visual",
-        )
-        visual_frames = ffmpeg.visual_fingerprints(
-            video_path, visual_frame_paths, self.config.visual_fps
-        )
-        timings["visual_extract_s"] = round(time.perf_counter() - stage, 3)
-
-        stage = time.perf_counter()
-        ocr_frame_paths: list[Path] = []
-        ocr_frames: list[dict] = []
-        ocr_segments: list[dict] = []
-        ocr_metadata: dict = {"backend": "none", "status": "disabled"}
-        if self.config.ocr_backend != "none":
-            region = parse_ocr_region(self.config.ocr_region) if self.config.ocr_region else None
-            interval = self.config.ocr_scan_interval_s if region else self.config.ocr_interval_s
-            ocr_frame_paths = ffmpeg.extract_frames(
-                video_path,
-                frames_dir / "ocr",
-                fps=1.0 / interval,
-                prefix="ocr",
-                region=region,
-            )
-            ocr_frames, ocr_segments, ocr_metadata, ocr_warnings = OCRService(
-                self.config
-            ).recognize(ocr_frame_paths, interval)
-            warnings.extend(ocr_warnings)
-        timings["ocr_s"] = round(time.perf_counter() - stage, 3)
-
-        run_asr = self.config.asr_policy == "always" or (
-            self.config.asr_policy == "if_no_subtitle" and not subtitle_segments
-        )
-        separation = None
-        detection = None
-        asr_audio = audio_path
-        can_transcribe = run_asr and self.config.asr_backend != "none" and audio_path is not None
-        separate_bgm = self.config.asr_separate_bgm
-        if can_transcribe and self.config.asr_auto_bgm and not separate_bgm:
-            stage = time.perf_counter()
-            try:
-                detection = detect_bgm(audio_path, Path(self.config.asr_bgm_model_dir))
-                separate_bgm = detection["status"] == "overlap"
-            except (ImportError, OSError, EOFError, RuntimeError, ValueError, wave.Error) as exc:
-                detection = {"status": "fallback_original"}
-                warnings.append(f"BGM detection failed, using original audio: {exc}")
-            timings["bgm_detection_s"] = round(time.perf_counter() - stage, 3)
-        if can_transcribe and separate_bgm:
-            stage = time.perf_counter()
-            model = Path(self.config.asr_separation_model)
-            separation = {"model": model.name, "status": "completed"}
-            try:
-                asr_audio = separate_dialogue(
-                    ffmpeg, video_path, audio_path, output_dir / "audio" / "dialogue_16k.wav", model
-                )
-                separation["audio_path"] = asr_audio
-            except (ImportError, OSError, EOFError, RuntimeError, ValueError, wave.Error) as exc:
-                separation["status"] = "fallback_original"
-                warnings.append(f"BGM separation failed, using original audio: {exc}")
-            timings["bgm_separation_s"] = round(time.perf_counter() - stage, 3)
-
-        stage = time.perf_counter()
-        if run_asr:
-            asr_segments, asr_metadata, asr_warnings = ASRService(self.config).transcribe(
-                asr_audio, output_dir / "asr"
-            )
-            warnings.extend(asr_warnings)
-            if detection is not None:
-                asr_metadata["bgm_detection"] = detection
-            if separation:
-                asr_metadata["bgm_separation"] = separation
-        else:
-            asr_segments = []
-            asr_metadata = {
-                "backend": self.config.asr_backend,
-                "status": "skipped_embedded_subtitle" if subtitle_segments else "disabled_by_policy",
-                "segment_count": 0,
-            }
-        timings["asr_s"] = round(time.perf_counter() - stage, 3)
+                    audio_timing_warning = f"audio timeline could not be checked: {exc}"
+                timings["audio_timing_check_s"] = round(time.perf_counter() - stage, 3)
+            audio_path, subtitle_artifacts, subtitle_segments, asr_segments, asr_metadata, warnings = audio.result()
+            visual_frames, ocr_frames, ocr_segments, ocr_metadata, ocr_warnings = visual.result()
+        if audio_path and audio_discontinuity is not None:
+            media["audio_timeline_discontinuity"] = audio_discontinuity
+        if audio_path and audio_timing_warning:
+            warnings.append(audio_timing_warning)
+        timings.update(audio_timings)
+        timings.update(visual_timings)
+        warnings.extend(ocr_warnings)
 
         timeline = _build_text_timeline(subtitle_segments, asr_segments, ocr_segments)
         windows = _build_text_windows(
@@ -276,7 +197,6 @@ class VideoAnalysisPipeline:
         )
 
         expected_visual = math.ceil(duration_s * self.config.visual_fps) if duration_s > 0 else 0
-        ocr_interval = self.config.ocr_scan_interval_s if self.config.ocr_region else self.config.ocr_interval_s
         expected_ocr = math.ceil(duration_s / ocr_interval) if duration_s > 0 else 0
         if expected_visual and len(visual_frames) < max(1, expected_visual - 1):
             warnings.append(
@@ -381,3 +301,93 @@ class VideoAnalysisPipeline:
         atomic_write_json(output_dir / "manifest.json", manifest)
         return manifest
 
+    def _analyze_audio(
+        self, ffmpeg: FFmpegService, video_path: Path, output_dir: Path, media: dict, timings: dict[str, float],
+    ) -> tuple[Path | None, list[Path], list[dict], list[dict], dict, list[str]]:
+        warnings: list[str] = []
+        stage = time.perf_counter()
+        subtitle_segments: list[dict] = []
+        subtitle_artifacts: list[Path] = []
+        if self.config.extract_embedded_subtitles and media.get("subtitle_streams"):
+            subtitle_segments, subtitle_artifacts, subtitle_warnings = ffmpeg.extract_embedded_subtitles(
+                video_path, media, output_dir / "subtitles"
+            )
+            warnings.extend(subtitle_warnings)
+        timings["subtitles_s"] = round(time.perf_counter() - stage, 3)
+
+        stage = time.perf_counter()
+        audio_path = ffmpeg.extract_audio(video_path, output_dir / "audio" / "mono_16k.wav")
+        if audio_path is None and media.get("audio_streams"):
+            warnings.append("audio stream was reported but could not be extracted")
+        timings["audio_extract_s"] = round(time.perf_counter() - stage, 3)
+
+        run_asr = self.config.asr_policy == "always" or (
+            self.config.asr_policy == "if_no_subtitle" and not subtitle_segments
+        )
+        separation = None
+        detection = None
+        asr_audio = audio_path
+        can_transcribe = run_asr and self.config.asr_backend != "none" and audio_path is not None
+        separate_bgm = self.config.asr_separate_bgm
+        if can_transcribe and self.config.asr_auto_bgm and not separate_bgm:
+            stage = time.perf_counter()
+            try:
+                detection = detect_bgm(audio_path, Path(self.config.asr_bgm_model_dir))
+                separate_bgm = detection["status"] == "overlap"
+            except (ImportError, OSError, EOFError, RuntimeError, ValueError, wave.Error) as exc:
+                detection = {"status": "fallback_original"}
+                warnings.append(f"BGM detection failed, using original audio: {exc}")
+            timings["bgm_detection_s"] = round(time.perf_counter() - stage, 3)
+        if can_transcribe and separate_bgm:
+            stage = time.perf_counter()
+            model = Path(self.config.asr_separation_model)
+            separation = {"model": model.name, "status": "completed"}
+            try:
+                asr_audio = separate_dialogue(
+                    ffmpeg, video_path, audio_path, output_dir / "audio" / "dialogue_16k.wav", model
+                )
+                separation["audio_path"] = asr_audio
+            except (ImportError, OSError, EOFError, RuntimeError, ValueError, wave.Error) as exc:
+                separation["status"] = "fallback_original"
+                warnings.append(f"BGM separation failed, using original audio: {exc}")
+            timings["bgm_separation_s"] = round(time.perf_counter() - stage, 3)
+
+        stage = time.perf_counter()
+        if run_asr:
+            asr_segments, asr_metadata, asr_warnings = ASRService(self.config).transcribe(
+                asr_audio, output_dir / "asr"
+            )
+            warnings.extend(asr_warnings)
+            if detection is not None:
+                asr_metadata["bgm_detection"] = detection
+            if separation:
+                asr_metadata["bgm_separation"] = separation
+        else:
+            asr_segments = []
+            asr_metadata = {
+                "backend": self.config.asr_backend,
+                "status": "skipped_embedded_subtitle" if subtitle_segments else "disabled_by_policy",
+                "segment_count": 0,
+            }
+        timings["asr_s"] = round(time.perf_counter() - stage, 3)
+        return audio_path, subtitle_artifacts, subtitle_segments, asr_segments, asr_metadata, warnings
+
+    def _analyze_visual(
+        self, ffmpeg: FFmpegService, video_path: Path, frames_dir: Path, ocr_interval: float, timings: dict[str, float],
+    ) -> tuple[list[dict], list[dict], list[dict], dict, list[str]]:
+        ocr_enabled = self.config.ocr_backend != "none"
+        region = parse_ocr_region(self.config.ocr_region) if ocr_enabled and self.config.ocr_region else None
+        stage = time.perf_counter()
+        visual_frames, ocr_paths = ffmpeg.extract_analysis_frames(
+            video_path, frames_dir, visual_fps=self.config.visual_fps,
+            ocr_fps=1.0 / ocr_interval if ocr_enabled else None, ocr_region=region,
+        )
+        timings["visual_extract_s"] = round(time.perf_counter() - stage, 3)
+
+        stage = time.perf_counter()
+        if ocr_enabled:
+            ocr_frames, ocr_segments, ocr_metadata, warnings = OCRService(self.config).recognize(ocr_paths, ocr_interval)
+        else:
+            ocr_frames, ocr_segments, ocr_metadata, warnings = [], [], {"backend": "none", "status": "disabled"}, []
+        timings["ocr_s"] = round(time.perf_counter() - stage, 3)
+        return visual_frames, ocr_frames, ocr_segments, ocr_metadata, warnings

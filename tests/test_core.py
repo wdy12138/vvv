@@ -10,6 +10,7 @@ import wave
 from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -156,6 +157,42 @@ class BackgroundMusicTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg is required")
 class PipelineIntegrationTest(unittest.TestCase):
+    def test_asr_and_ocr_can_run_at_the_same_time(self):
+        asr_started = Event()
+        ocr_started = Event()
+
+        def transcribe(audio_path, output_dir):
+            asr_started.set()
+            self.assertTrue(ocr_started.wait(5))
+            return [], {"status": "completed"}, []
+
+        def recognize(paths, interval):
+            ocr_started.set()
+            self.assertTrue(asr_started.wait(5))
+            return [], [], {"status": "completed"}, []
+
+        config = AnalysisConfig(asr_backend="whisper.cpp", asr_policy="always", ocr_backend="tesseract")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.mp4"
+            source.touch()
+            with (
+                patch("video_compare_data.pipeline.FFmpegService") as ffmpeg,
+                patch("video_compare_data.pipeline.tool_version", return_value=None),
+                patch("video_compare_data.pipeline.ASRService.transcribe", side_effect=transcribe),
+                patch.object(OCRService, "recognize", side_effect=recognize),
+            ):
+                ffmpeg.return_value.probe.return_value = {
+                    "video_streams": [{}], "audio_streams": [{"sample_rate": 16000}], "duration_s": 1.0,
+                }
+                ffmpeg.return_value.extract_audio.return_value = root / "output/audio/mono_16k.wav"
+                ffmpeg.return_value.has_audio_timestamp_discontinuity.return_value = False
+                ffmpeg.return_value.extract_analysis_frames.return_value = ([], [])
+                manifest = VideoAnalysisPipeline(config).analyze(source, root / "output")
+
+        self.assertEqual(manifest["asr"]["status"], "completed")
+        self.assertEqual(manifest["ocr"]["status"], "completed")
+
     def test_audio_extraction_preserves_delayed_start_and_timestamp_gap(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

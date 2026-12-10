@@ -4,9 +4,10 @@ import json
 import logging
 import math
 import sqlite3
+import tempfile
 from uuid import uuid4
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import ExitStack, closing
 from difflib import SequenceMatcher
 from pathlib import Path
 from statistics import median
@@ -14,7 +15,8 @@ from threading import Lock
 
 from .catalog import initialize_catalog, update_series, upsert_series
 from .utils import normalize_text, now_iso
-from .vector_search import MAX_DHASH_DISTANCE, MilvusFrameIndex, fingerprint_values
+from .vector_search import MAX_DHASH_DISTANCE, SSCD_GEOMETRY_MAX_RELAXATION, MilvusFrameIndex, fingerprint_values
+from .visual_geometry import SHORT_MATCH_STEP, CropVerifier, open_video
 
 
 logger = logging.getLogger(__name__)
@@ -120,16 +122,21 @@ class ReferenceLibrary:
                     raise ValueError("入库视频缺少媒体资产")
                 db.execute("UPDATE video_episodes SET asset_id = ? WHERE public_id = ?", (asset_id, job_id))
 
-    def sync_index(self, episode_id: str | None = None, *, rebuild: bool = False) -> int:
+    def sync_index(self, episode_id: str | None = None, *, rebuild: bool = False, include_embeddings: bool = True) -> int:
         if self.vector_index is None:
             return 0
         index = self.vector_index
         with self.index_lock:
             created = index.initialize()
+            targets = [(index.binary_key, False)]
+            if include_embeddings and index.sscd_name:
+                targets.append((index.key, True))
+            updated = set()
             with closing(self.connect()) as reader, closing(self.connect()) as writer:
                 if created or rebuild:
                     with writer:
-                        writer.execute("DELETE FROM visual_indexed_episode WHERE index_key = ?", (index.key,))
+                        for key in index.created_keys | ({key for key, _ in targets} if rebuild else set()):
+                            writer.execute("DELETE FROM visual_indexed_episode WHERE index_key = ?", (key,))
                 asset_column = ", (SELECT asset_id FROM video_episodes WHERE public_id = r.id) AS asset_id" if self.storage else ""
                 sql = f"""
                     SELECT r.id, r.filename, r.features{asset_column} FROM reference_video r
@@ -137,19 +144,23 @@ class ReferenceLibrary:
                         SELECT 1 FROM visual_indexed_episode i WHERE i.episode_id = r.id AND i.index_key = ?
                     )
                 """
-                args = (index.key,)
                 if episode_id:
                     sql += " AND r.id = ?"
-                    args += (episode_id,)
-                count = 0
-                for row in reader.execute(sql, args):
-                    asset = {"asset_id": row["asset_id"]} if self.storage else {}
-                    index.add(row["id"], row["filename"], json.loads(row["features"]), **asset)
-                    with writer:
-                        insert = "INSERT IGNORE INTO" if self.storage else "INSERT OR IGNORE INTO"
-                        writer.execute(insert + " visual_indexed_episode VALUES (?, ?)", (index.key, row["id"]))
-                    count += 1
-                return count
+                for key, embeddings in targets:
+                    args = (key, episode_id) if episode_id else (key,)
+                    for row in reader.execute(sql, args):
+                        asset = {"asset_id": row["asset_id"]} if self.storage else {}
+                        payload = json.loads(row["features"])
+                        if embeddings:
+                            if not index.add_embeddings(row["id"], row["filename"], payload, **asset) and payload["frames"]:
+                                continue
+                        else:
+                            index.add_binary(row["id"], payload, **asset)
+                        with writer:
+                            insert = "INSERT IGNORE INTO" if self.storage else "INSERT OR IGNORE INTO"
+                            writer.execute(insert + " visual_indexed_episode VALUES (?, ?)", (key, row["id"]))
+                        updated.add(row["id"])
+            return len(updated)
 
     def list(self) -> list[dict]:
         with closing(self.connect()) as db:
@@ -185,6 +196,7 @@ class ReferenceLibrary:
 
     def compare(self, manifest: dict, job_id: str, *, audit_lexical: bool = False) -> dict:
         query = features(manifest)
+        filename = manifest["source"]["filename"]
         if self.text_index is not None:
             query["text"] = self.text_index.recover_subtitles(job_id, query["text"])
         candidates = None
@@ -194,11 +206,18 @@ class ReferenceLibrary:
             raise ValueError("对比字面检索需要配置 SQLite FTS5 与 MySQL ngram")
         if self.vector_index is not None and query["frames"]:
             try:
-                self.sync_index()
-                candidates = self.vector_index.find(job_id, manifest["source"]["filename"], query)
+                self.sync_index(include_embeddings=False)
+                candidates = self.vector_index.find(job_id, filename, query, warnings=warnings)
             except Exception:
                 logger.exception("Milvus 检索失败，回退到本地 dHash")
                 warnings.append("Milvus 或 SSCD 暂不可用，本次已使用本地 dHash 比对。")
+            if candidates is not None:
+                try:
+                    for ref, points in self._verify_crop_candidates(job_id, filename, query, candidates).items():
+                        candidates[ref].setdefault("sscd", []).extend(points)
+                except Exception:
+                    logger.exception("画面几何验证不可用")
+                    warnings.append("画面几何验证不可用，保留原有召回结果。")
         text_candidates = None
         text_backend = "direct" if query["text"] else "none"
         if self.text_index is not None and query["text"]:
@@ -254,10 +273,43 @@ class ReferenceLibrary:
                 if audit_lexical:
                     shadow_hits.extend(compare_reference(query, reference, descriptor, anchors=anchors,
                                                         text_groups=shadow_groups.get(row["id"], [])))
-        def hit_order(hit):
-            return -hit["score"], -hit["preview"]["duration_s"], hit["reference_video"]["id"]
+        if candidates is not None and (not hits or (audit_lexical and not shadow_hits)):
+            try:
+                verified = self._verify_crop_candidates(job_id, filename, query, candidates, adaptive=True)
+            except Exception:
+                logger.exception("画面几何兜底验证不可用")
+                warnings.append("画面几何兜底验证不可用。")
+                verified = {}
+            if verified:
+                fallback_hits = []
+                with closing(self.connect()) as db:
+                    for ref, points in verified.items():
+                        row = db.execute(
+                            "SELECT id, title, episode, duration_s, source_hash, sampling_fps "
+                            "FROM reference_video WHERE id = ?", (ref,),
+                        ).fetchone()
+                        if row is not None:
+                            reference = {"sha256": row["source_hash"], "duration_s": row["duration_s"],
+                                         "fps": row["sampling_fps"]}
+                            descriptor = {key: row[key] for key in ("id", "title", "episode")}
+                            fallback_hits.extend(compare_reference(query, reference, descriptor,
+                                                                   anchors={"sscd": points}, text_groups=[]))
+                if not hits:
+                    hits = fallback_hits
+                if audit_lexical and not shadow_hits:
+                    shadow_hits = fallback_hits
+        if candidates is not None:
+            try:
+                supplementary = self._supplement_short_matches(job_id, filename, query, candidates, hits)
+            except Exception:
+                logger.exception("短片段几何验证不可用")
+                warnings.append("短片段几何验证不可用。")
+            else:
+                hits.extend(supplementary)
+                if audit_lexical and shadow_hits is not hits:
+                    shadow_hits.extend(supplementary)
 
-        hits.sort(key=hit_order)
+        hits = _deduplicate_comparison_hits(hits)
         report = {
             "schema_version": "1.0",
             "job_id": job_id,
@@ -272,9 +324,137 @@ class ReferenceLibrary:
             "warnings": warnings,
         }
         if audit_lexical:
-            shadow_hits.sort(key=hit_order)
-            report["lexical_audit"] = _lexical_audit(text_audit.get("cues", []), hits, shadow_hits)
+            report["lexical_audit"] = _lexical_audit(text_audit.get("cues", []), hits,
+                                                    _deduplicate_comparison_hits(shadow_hits))
         return report
+
+    def _verify_crop_candidates(self, job_id, filename, query, candidates, *, adaptive: bool = False):
+        index = self.vector_index
+        tracks = []
+        for ref, by_kind in candidates.items():
+            loose = by_kind.get("sscd_candidate", [])
+            if not loose:
+                continue
+            stride = loose[0].get("sample_stride", 1)
+            step = stride / query["fps"]
+            strong = _timed_chains(by_kind.get("sscd", []), step, stagger_unit_rate=True)
+            if strong and strong[0][0][-1]["query_s"] - strong[0][0][0]["query_s"] + step >= .75 * query["duration_s"]:
+                continue
+            adaptive_distance = None
+            if adaptive:
+                weak = by_kind.get("sscd_fallback", [])
+                if not weak or len({point["query_s"] for point in loose}) < 2:
+                    continue
+                loose = loose + weak
+                adaptive_distance = round(1 - index.sscd_candidate_score, 4)
+            coarse = _timed_chains(loose, step, stagger_unit_rate=True, adaptive_distance=adaptive_distance)
+            if coarse:
+                chain, rate = coarse[0]
+                tracks.append((-len(chain), sum(p["distance"] for p in chain) / len(chain), ref, chain, rate, stride))
+        verified_by_ref = {}
+        if not tracks:
+            return verified_by_ref
+
+        with tempfile.TemporaryDirectory(prefix="crop-verify-") as temporary:
+            workspace = Path(temporary)
+            query_path = self._comparison_source(job_id, filename, workspace / "query")
+            if query_path is None:
+                return verified_by_ref
+            with open_video(query_path) as query_video, closing(self.connect()) as db:
+                verifier = CropVerifier(query_video)
+                for _, _, ref, chain, rate, stride in sorted(tracks, key=lambda track: track[:3])[:6]:
+                    row = db.execute("SELECT filename FROM reference_video WHERE id = ?", (ref,)).fetchone()
+                    if not row:
+                        continue
+                    try:
+                        ref_path = self._comparison_source(ref, row["filename"], workspace / ref)
+                        if ref_path is None:
+                            continue
+                        with open_video(ref_path) as reference_video:
+                            verified = verifier.verify(reference_video, chain, rate, query_duration=query["duration_s"],
+                                                       step=stride / query["fps"])
+                    except OSError:
+                        logger.warning("无法读取候选素材 %s 进行几何验证", ref, exc_info=True)
+                        continue
+                    for point in verified:
+                        point["sample_stride"] = stride
+                        if adaptive:
+                            point["geometry_fallback"] = True
+                    if verified:
+                        verified_by_ref[ref] = verified
+        return verified_by_ref
+
+    def _comparison_source(self, episode_id, filename, directory):
+        index = self.vector_index
+        root = index.jobs_dir / episode_id
+        local = root / "input" / Path(filename).name
+        if local.is_file():
+            return local
+        return index.resolve_source(root, directory) if index.resolve_source else None
+
+    def _supplement_short_matches(self, job_id, filename, query, candidates, existing_hits):
+        covered = [hit["query"] for hit in existing_hits
+                   if "identical" in hit["kinds"] or (abs(hit.get("reference_rate", 1) - 1) <= .1 and
+                       ("sscd" in hit["kinds"] or (hit["anchors"] and median(p["distance"] for p in hit["anchors"]) <= 3)))]
+
+        def accounted_for(seconds):
+            return any(span["start_s"] <= seconds < span["end_s"] for span in covered)
+
+        candidates_by_second = defaultdict(dict)
+        for ref, by_kind in candidates.items():
+            for point in by_kind.get("sscd_probe", []):
+                seconds = point["query_s"] + SHORT_MATCH_STEP / 2
+                if accounted_for(seconds):
+                    continue
+                bucket = candidates_by_second[int(seconds)]
+                previous = bucket.get(ref)
+                if previous is None or previous["similarity"] < point["similarity"]:
+                    bucket[ref] = point
+        shortlist = [item for bucket in candidates_by_second.values()
+                     for item in sorted(bucket.items(), key=lambda item: -item[1]["similarity"])[:2]]
+        if not shortlist:
+            return []
+
+        hits = []
+        with tempfile.TemporaryDirectory(prefix="short-verify-") as temporary, ExitStack() as stack:
+            workspace = Path(temporary)
+            query_path = self._comparison_source(job_id, filename, workspace / "query")
+            if query_path is None:
+                return []
+            verifier = CropVerifier(stack.enter_context(open_video(query_path)))
+            db = stack.enter_context(closing(self.connect()))
+            opened = {}
+            for ref, point in sorted(shortlist, key=lambda item: -item[1]["similarity"]):
+                if accounted_for(point["query_s"] + SHORT_MATCH_STEP / 2):
+                    continue
+                if ref not in opened:
+                    opened[ref] = None
+                    row = db.execute("SELECT id, title, episode, filename, duration_s, source_hash, sampling_fps "
+                                     "FROM reference_video WHERE id = ?", (ref,)).fetchone()
+                    if row is not None:
+                        try:
+                            path = self._comparison_source(ref, row["filename"], workspace / ref)
+                            if path is not None:
+                                opened[ref] = row, stack.enter_context(open_video(path)), {}
+                        except OSError as exc:
+                            logger.info("跳过不可读取的短片段候选素材 %s: %s", ref, exc)
+                if opened[ref] is None:
+                    continue
+                row, video, reference_features = opened[ref]
+                points = verifier.verify_short_match(video, point, query["duration_s"], reference_features)
+                if not points:
+                    continue
+                for frame in points:
+                    frame["sample_stride"] = query["fps"] * SHORT_MATCH_STEP
+                reference = {"sha256": row["source_hash"], "duration_s": row["duration_s"], "fps": row["sampling_fps"]}
+                descriptor = {key: row[key] for key in ("id", "title", "episode")}
+                matches = compare_reference(query, reference, descriptor, anchors={"sscd": points}, text_groups=[])
+                if matches:
+                    match = matches[0]
+                    match["score"] = _score_short_match(match["score"], match["anchor_count"])
+                    hits.append(match)
+                    covered.append(match["query"])
+        return hits
 
 
 def _lexical_audit(cues, fts_hits, mysql_hits):
@@ -343,12 +523,13 @@ def _visual_anchors(query: dict, reference: dict, mirrored: bool) -> list[dict]:
     ))[:12]
 
 
-def _chains_for_rate(anchors, step: float, rate: float, shift: float = 0):
+def _chains_for_rate(anchors, step: float, rate: float, shift: float = 0, *, geometry: bool = False):
     offsets: dict[int, dict[float, dict]] = defaultdict(dict)
     tolerance = step * max(1, rate)
+    bucket_width = tolerance * 1.5 if geometry else tolerance
     for anchor in anchors:
         q, r = anchor["query_s"], anchor["reference_s"]
-        bucket = offsets[round((r - q * rate) / tolerance + shift)]
+        bucket = offsets[round((r - q * rate) / bucket_width + shift)]
         previous = bucket.get(q)
         if previous is None or anchor["distance"] < previous["distance"]:
             bucket[q] = anchor
@@ -359,7 +540,9 @@ def _chains_for_rate(anchors, step: float, rate: float, shift: float = 0):
             if chain:
                 q_gap = anchor["query_s"] - chain[-1]["query_s"]
                 r_gap = anchor["reference_s"] - chain[-1]["reference_s"]
-                if not (0 < q_gap <= step * 3.1 and 0 < r_gap <= tolerance * 3.1):
+                # Geometric matches are verified frame pairs, but the seek window can move them off the sampling grid.
+                aligned = abs(r_gap - q_gap * rate) <= tolerance if geometry else r_gap <= tolerance * 3.1
+                if not (0 < q_gap <= step * 3.1 and r_gap > 0 and aligned):
                     if len(chain) >= 3:
                         chains.append(chain)
                     chain = []
@@ -369,7 +552,17 @@ def _chains_for_rate(anchors, step: float, rate: float, shift: float = 0):
     return chains
 
 
-def _timed_chains(anchors: list[dict], step: float):
+def _is_adaptive_geometry_chain(chain, standard_distance: float) -> bool:
+    supported = sorted(point["distance"] for point in chain if not point.get("geometry_fallback"))
+    if len(supported) < 2 or len(supported) == len(chain):
+        return False
+    # Limit the relaxation by the weaker of the two supporting scores.
+    relaxation = min(SSCD_GEOMETRY_MAX_RELAXATION, (standard_distance - supported[1]) * 2 / 3)
+    return max(point["distance"] for point in chain) <= standard_distance + relaxation
+
+
+def _timed_chains(anchors: list[dict], step: float, *, stagger_unit_rate: bool = False, geometry: bool = False,
+                  adaptive_distance: float | None = None):
     # Rotation queries may return the same pair several times. Keep its best distance.
     pairs = {}
     for anchor in sorted(anchors, key=lambda row: row["distance"]):
@@ -379,8 +572,11 @@ def _timed_chains(anchors: list[dict], step: float):
     ranked = {}
     rates = [1.0] + [value / 20 for value in range(10, 51) if value != 20]
     for rate in rates:
-        for shift in ((0,) if rate == 1 else (0, 0.5)):
-            for chain in _chains_for_rate(pairs.values(), step, rate, shift):
+        shifts = (0, .25, .5, .75) if geometry else ((0,) if rate == 1 and not stagger_unit_rate else (0, .5))
+        for shift in shifts:
+            for chain in _chains_for_rate(pairs.values(), step, rate, shift, geometry=geometry):
+                if adaptive_distance is not None and not _is_adaptive_geometry_chain(chain, adaptive_distance):
+                    continue
                 offsets = [point["reference_s"] - rate * point["query_s"] for point in chain]
                 midpoint = median(offsets)
                 error = sum(abs(value - midpoint) for value in offsets)
@@ -470,12 +666,34 @@ def _span(start: float, end: float, duration: float) -> dict:
     return {"start_s": round(max(0, start), 3), "end_s": round(min(end, duration), 3)}
 
 
-def _overlap(a: dict, b: dict) -> bool:
+def _overlap(a: dict, b: dict, *, minimum: float = .3) -> bool:
     return all(
         min(a[side]["end_s"], b[side]["end_s"]) - max(a[side]["start_s"], b[side]["start_s"])
-        > 0.3 * min(a[side]["end_s"] - a[side]["start_s"], b[side]["end_s"] - b[side]["start_s"])
+        > minimum * min(a[side]["end_s"] - a[side]["start_s"], b[side]["end_s"] - b[side]["start_s"])
         for side in ("query", "reference")
     )
+
+
+def _deduplicate_comparison_hits(hits: list[dict]) -> list[dict]:
+    def hit_order(hit):
+        return -hit["score"], -hit["preview"]["duration_s"], hit["reference_video"]["id"]
+
+    by_reference = defaultdict(list)
+    unique = []
+    for hit in sorted(hits, key=hit_order):
+        ref = hit["reference_video"]["id"]
+        # Independent verification passes can return a tighter window inside the same match.
+        if any(_overlap(hit, existing, minimum=.8) for existing in by_reference[ref]):
+            continue
+        by_reference[ref].append(hit)
+        unique.append(hit)
+    return unique
+
+
+def _score_short_match(score: int, anchor_count: int) -> int:
+    # A quarter-second probe should not accrue evidence twice as fast as the regular 2 fps fingerprints.
+    normalized_count = round(anchor_count * SHORT_MATCH_STEP * 2)
+    return score - min(12, anchor_count) + min(12, normalized_count)
 
 
 def compare_reference(
@@ -484,15 +702,26 @@ def compare_reference(
 ) -> list[dict]:
     matches: list[dict] = []
     if anchors is None:
-        chains = [(kind, chain, 1) for kind, mirror in (("visual", False), ("mirror", True))
+        chains = [(kind, chain, 1, 1) for kind, mirror in (("visual", False), ("mirror", True))
                   for chain in _visual_anchors(query, reference, mirror)]
     else:
         step = max(1 / query["fps"], 1 / reference["fps"])
-        chains = [(kind, chain, rate) for kind, points in anchors.items()
-                  for chain, rate in _timed_chains(points, step)]
-    for kind, chain, rate in chains:
-        query_interval = 1 / query["fps"]
-        reference_interval = rate * query_interval if rate != 1 else 1 / reference["fps"]
+        chains = []
+        for kind, points in anchors.items():
+            if kind in ("sscd_candidate", "sscd_fallback", "sscd_probe"):
+                continue
+            stride = points[0].get("sample_stride", 1) if points else 1
+            chains.extend((kind, chain, rate, stride) for chain, rate in _timed_chains(
+                points, step * stride, stagger_unit_rate=kind == "sscd",
+            ))
+            if kind == "sscd":
+                verified = [point for point in points if point.get("geometry_inliers")]
+                chains.extend((kind, chain, rate, stride) for chain, rate in _timed_chains(
+                    verified, step * stride, geometry=True,
+                ))
+    for kind, chain, rate, stride in chains:
+        query_interval = stride / query["fps"]
+        reference_interval = rate * query_interval if rate != 1 else stride / reference["fps"]
         distance = median(point["distance"] for point in chain)
         penalty = distance * 36 if kind == "sscd" else distance
         matches.append({

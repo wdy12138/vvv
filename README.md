@@ -112,7 +112,9 @@ video-data-api
 
 - dHash 索引存参考侧原始指纹。查询侧用原始和镜像指纹检索同一个集合。SSCD 使用 `FLOAT_VECTOR` 保存模型输出的 512 维 FP32 向量，按余弦相似度检索。启用 MySQL 时，帧记录包含自增媒体资产 ID 和毫秒时间戳。SSCD 的模型文件哈希参与集合命名。查询侧检查原始方向和三个直角旋转。
 - 默认二进制索引为 `BIN_IVF_FLAT`，浮点索引为 HNSW。 `MILVUS_DHASH_INDEX=BIN_FLAT` 可用于精确二进制搜索，需使用新的 `MILVUS_COLLECTION_PREFIX`。 `MILVUS_TOP_K` 默认 40， `SSCD_MIN_SCORE` 默认 0.75。近似检索和 Top K 都可能丢失候选，阈值应根据实际视频验证。
-- 新分集在 SQLite 提交后写入 Milvus。索引失败时保留分集，并在后续查询时重试。已有分集可以提前用 `video-data index-visual` 回填，缺少历史帧图时会从原视频重新抽帧。使用 `--rebuild` 可重写已有索引记录；如果更换一套短剧库，给它分配独立的 `MILVUS_COLLECTION_PREFIX`。外部 Milvus 可通过 `MILVUS_TOKEN` 和 `MILVUS_DB` 配置连接。
+- 新分集提交后分别写入 dHash 和已启用的 SSCD 索引。查询会补齐 dHash 索引，并使用已建成的 SSCD 索引。用 `video-data index-visual` 回填历史分集的 SSCD，缺少历史帧图时会从原视频重新抽帧。使用 `--rebuild` 可重写已有索引记录。如果更换一套短剧库，给它分配独立的 `MILVUS_COLLECTION_PREFIX`。外部 Milvus 可通过 `MILVUS_TOKEN` 和 `MILVUS_DB` 配置连接。
+- `SSCD_DEVICE=mps` 可在支持 Metal 的 Apple 芯片上加速推理。`SSCD_IMAGE_SIZE` 和 `SSCD_FRAME_STRIDE` 的默认值分别为 `320` 和 `1`。改变尺寸或采样间隔会启用另一个 SSCD 集合，需重新回填，dHash 集合继续使用。
+- 安装 `visual-geometry` 并将 `SSCD_GEOMETRY_MIN_SCORE` 设为低于 `SSCD_MIN_SCORE` 的值，可对较弱的 SSCD 候选执行局部特征匹配与仿射验证。须有多个画面支持同一时间对齐才会加入结果，直接命中的画面和文字仍按原来的规则处理。
 - 未配置 Milvus 时使用原有本地比对。Milvus 或模型暂不可用时，查重回退到本地 dHash 和文字比对，并在报告中标记。配置 Milvus 时，命中的画面支持 0.5～2.5 倍固定变速的时间拟合及对齐预览。速度持续变化的镜头和重度裁剪仍可能漏检。
 
 ## 快速开始

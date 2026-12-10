@@ -260,11 +260,6 @@ class FFmpegService:
     ) -> list[Path]:
         output_dir.mkdir(parents=True, exist_ok=True)
         pattern = output_dir / f"{prefix}_%08d.jpg"
-        filter_value = f"fps={fps},"
-        if region:
-            x, y, width, height = region
-            filter_value += f"crop=iw*{width}:ih*{height}:iw*{x}:ih*{y},"
-        filter_value += f"scale={self.config.image_width}:-2:flags=lanczos"
         run_command(
             [
                 self.ffmpeg,
@@ -278,7 +273,7 @@ class FFmpegService:
                 "-map",
                 "0:v:0",
                 "-vf",
-                filter_value,
+                f"fps={fps},{self._jpeg_filter(region)}",
                 "-q:v",
                 str(self.config.jpeg_quality),
                 str(pattern),
@@ -286,6 +281,64 @@ class FFmpegService:
             timeout_s=self.config.command_timeout_s,
         )
         return sorted(output_dir.glob(f"{prefix}_*.jpg"))
+
+    def _jpeg_filter(self, region: tuple[float, float, float, float] | None = None) -> str:
+        scale = f"scale={self.config.image_width}:-2:flags=lanczos"
+        if region is None:
+            return scale
+        x, y, width, height = region
+        return f"crop=iw*{width}:ih*{height}:iw*{x}:ih*{y},{scale}"
+
+    def extract_rgb_samples(self, video_path: Path, *, fps: float, stride: int, size: int) -> bytes:
+        # Select after the same fps filter as the analysis pipeline so frame indices retain their timestamps.
+        filters = f"fps={fps},select=not(mod(n\\,{stride})),scale={size}:{size}:flags=bilinear,format=rgb24"
+        return run_command(
+            [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2", "-i", str(video_path),
+             "-map", "0:v:0", "-vf", filters, "-fps_mode", "passthrough", "-threads:v", "1",
+             "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
+            timeout_s=self.config.command_timeout_s, text=False,
+        ).stdout
+
+    def extract_analysis_frames(
+        self,
+        video_path: Path,
+        frames_dir: Path,
+        *,
+        visual_fps: float,
+        ocr_fps: float | None = None,
+        ocr_region: tuple[float, float, float, float] | None = None,
+    ) -> tuple[list[dict], list[Path]]:
+        visual_dir = frames_dir / "visual"
+        visual_dir.mkdir(parents=True, exist_ok=True)
+        ocr_dir = frames_dir / "ocr"
+        visual_input = "[0:v:0]"
+        filters = []
+        if ocr_fps is not None:
+            ocr_dir.mkdir(parents=True, exist_ok=True)
+            filters.append("[0:v:0]split=2[visual_input][ocr_input]")
+            filters.append(f"[ocr_input]fps={ocr_fps},{self._jpeg_filter(ocr_region)}[ocr_jpeg]")
+            visual_input = "[visual_input]"
+        filters.extend([
+            f"{visual_input}fps={visual_fps},split=2[visual_frames][hash_frames]",
+            f"[visual_frames]{self._jpeg_filter()}[visual_jpeg]",
+            "[hash_frames]scale=9:8:flags=lanczos,format=gray[hash_pixels]",
+        ])
+        quality = str(self.config.jpeg_quality)
+        command = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-filter_complex_threads", "1", "-i", str(video_path),
+            "-filter_complex", ";".join(filters),
+            "-map", "[visual_jpeg]", "-threads:v", "1", "-q:v", quality, str(visual_dir / "visual_%08d.jpg"),
+        ]
+        if ocr_fps is not None:
+            command.extend([
+                "-map", "[ocr_jpeg]", "-threads:v", "1", "-q:v", quality, str(ocr_dir / "ocr_%08d.jpg"),
+            ])
+        command.extend(["-map", "[hash_pixels]", "-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+        completed = run_command(command, timeout_s=self.config.command_timeout_s, text=False)
+        visual_paths = sorted(visual_dir.glob("visual_*.jpg"))
+        ocr_paths = sorted(ocr_dir.glob("ocr_*.jpg")) if ocr_fps is not None else []
+        return self._frame_fingerprints(completed.stdout, visual_paths, visual_fps), ocr_paths
 
     @staticmethod
     def _dhash(raw: bytes, mirrored: bool = False) -> str:
@@ -326,7 +379,9 @@ class FFmpegService:
             timeout_s=self.config.command_timeout_s,
             text=False,
         )
-        raw = completed.stdout
+        return self._frame_fingerprints(completed.stdout, frame_paths, fps)
+
+    def _frame_fingerprints(self, raw: bytes, frame_paths: list[Path], fps: float) -> list[dict]:
         raw_count = len(raw) // 72
         count = min(raw_count, len(frame_paths))
         frames: list[dict] = []

@@ -282,8 +282,9 @@ function showMatch(hit, index) {
     const details = node("details", undefined, "evidence-note");
     details.append(node("summary", label));
     for (const anchor of hit.anchors) {
-      const metric = anchor.metric === "cosine_distance" ? "余弦距离 " : "指纹距离 ";
-      details.append(node("p", "上传 " + time(anchor.query_s) + " · 库内 " + time(anchor.reference_s) + " · " + metric + anchor.distance));
+      const evidence = anchor.geometry_inliers ? "几何一致特征点 " + anchor.geometry_inliers :
+        (anchor.metric === "cosine_distance" ? "余弦距离 " : "指纹距离 ") + anchor.distance;
+      details.append(node("p", "上传 " + time(anchor.query_s) + " · 库内 " + time(anchor.reference_s) + " · " + evidence));
     }
     notes.push(details);
   }
