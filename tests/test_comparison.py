@@ -143,6 +143,41 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual([(hit["reference_video"]["id"], hit["kinds"]) for hit in report["hits"]],
                              [("exact", ["identical"]), ("candidate", ["sscd"])])
 
+    def test_predecode_releases_index_lock_and_retries_only_unwritten_models(self):
+        index = Mock()
+        index.client = object()
+        index.binary_key, index.key, index.isc21_key = "dhash", "sscd", "isc21"
+        index.sscd_name, index.isc21_name = "sscd_collection", "isc21_collection"
+        index.initialize.return_value = False
+        index.add_embeddings.return_value = 1
+        index.add_isc21_embeddings.side_effect = [OSError("write failed"), 1]
+        manifest = {
+            "source": {"filename": "video.mp4", "sha256": "source"},
+            "media": {"duration_s": 3},
+            "visual": {"sampling_fps": 2, "frames": [{"timestamp_s": 0}]},
+            "text_timeline": [],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            library = ReferenceLibrary(Path(root) / "catalog.sqlite3", index)
+            library.add("ref", "参考剧", "1", manifest)
+
+            def decode(encoder, episode_id, filename, payload):
+                self.assertFalse(library.index_lock.locked())
+                self.assertEqual((episode_id, filename, payload["sha256"]), ("ref", "video.mp4", "source"))
+                return encoder
+
+            index.decode_reference.side_effect = decode
+            with self.assertRaises(OSError):
+                library.sync_index("ref", predecode=True)
+            self.assertEqual(library.sync_index("ref", predecode=True), 1)
+            self.assertEqual(library.sync_index("ref", predecode=True), 0)
+            self.assertEqual([call.args[0] for call in index.decode_reference.call_args_list],
+                             [index.encoder, index.isc21_encoder, index.isc21_encoder])
+            index.add_binary.assert_called_once()
+            index.add_embeddings.assert_called_once()
+            self.assertIs(index.add_embeddings.call_args.kwargs["decoded"], index.encoder)
+            self.assertIs(index.add_isc21_embeddings.call_args.kwargs["decoded"], index.isc21_encoder)
+
     def test_sscd_stride_retains_sample_interval_in_match_bounds(self):
         query = {"sha256": "query", "fps": 2, "duration_s": 5, "text": []}
         reference = query | {"sha256": "ref", "duration_s": 50}

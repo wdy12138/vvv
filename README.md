@@ -98,6 +98,8 @@ asr:
 
 入库时仍从移动硬盘读取 MP4。已经关联 M3U8 的分集在线播放时优先使用 HLS。查重取帧、兼容播放和下载可按需读取同一 M3U8。下载包和兼容播放的临时 MP4 随请求结束清理。分集的原片路径供离线处理使用，离线补建画面索引可执行 `video-data index-visual --offline-media`。抽取清单及各检索索引仍由现有目录和连接配置管理。
 
+ISC21 使用 MPS 补建时，可在 `index-visual` 加上 `--fuse-isc21-mps`，融合卷积与批归一化以缩短推理时间。此选项默认关闭，开启后向量可能出现微小的 FP32 舍入差异。
+
 ## Milvus 视觉索引
 
 下载官方 `sscd_disc_mixup` TorchScript 权重到本地。Docker 模式把 Milvus 数据写入独立卷，参考库继续使用 `./data`。

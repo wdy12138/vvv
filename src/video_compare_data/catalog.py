@@ -108,6 +108,14 @@ def upsert_series(
     return item["id"]
 
 
+def set_missing_series_cover(db, series_id: str, job_id: str, filename: str) -> bool:
+    return db.execute(
+        "UPDATE library_series SET cover_job_id = ?, cover_path = ? "
+        "WHERE id = ? AND (cover_path IS NULL OR cover_path = '')",
+        (job_id, filename, series_id),
+    ).rowcount == 1
+
+
 def _episode_order(item: dict) -> tuple:
     digits = re.search(r"[0-9]+", unicodedata.normalize("NFKC", item["episode"]))
     return (digits is None, int(digits[0]) if digits else 0, item["episode"], item["id"])

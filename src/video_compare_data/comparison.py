@@ -13,7 +13,7 @@ from difflib import SequenceMatcher
 from functools import partial
 from pathlib import Path
 from statistics import median
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 
 from .catalog import initialize_catalog, update_series, upsert_series
 from .config import AnalysisConfig
@@ -55,6 +55,8 @@ class ReferenceLibrary:
         self.path = path
         self.vector_index = vector_index
         self.index_lock = Lock()
+        # Retain the current and next episode's decoded RGB without holding one copy per worker.
+        self.index_decode_slots = BoundedSemaphore(2)
         self.text_index = text_index
         self.text_sources = text_sources
         self.text_lock = Lock()
@@ -139,12 +141,49 @@ class ReferenceLibrary:
                     raise ValueError("入库视频缺少媒体资产")
                 db.execute("UPDATE video_episodes SET asset_id = ? WHERE public_id = ?", (asset_id, job_id))
 
-    def sync_index(self, episode_id: str | None = None, *, rebuild: bool = False, include_embeddings: bool = True) -> int:
+    def sync_index(self, episode_id: str | None = None, *, rebuild: bool = False, include_embeddings: bool = True,
+                   predecode: bool = False) -> int:
         if self.vector_index is None:
             return 0
         index = self.vector_index
+        if predecode and episode_id and include_embeddings and not rebuild:
+            if index.client is None:
+                with self.index_lock:
+                    self._initialize_visual_index()
+            with self.index_decode_slots:
+                source_hash, decoded = self._decode_episode(episode_id)
+                return self._sync_index(episode_id, rebuild=False, include_embeddings=True,
+                                        source_hash=source_hash, decoded=decoded)
+        return self._sync_index(episode_id, rebuild=rebuild, include_embeddings=include_embeddings)
+
+    def _initialize_visual_index(self):
+        index = self.vector_index
+        if index.initialize() and index.created_keys:
+            with closing(self.connect()) as db, db:
+                for key in index.created_keys:
+                    db.execute("DELETE FROM visual_indexed_episode WHERE index_key = ?", (key,))
+
+    def _decode_episode(self, episode_id):
+        index = self.vector_index
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT filename, features FROM reference_video WHERE id = ?", (episode_id,)).fetchone()
+            if row is None:
+                return None, {}
+            indexed = {item["index_key"] for item in db.execute(
+                "SELECT index_key FROM visual_indexed_episode WHERE episode_id = ?", (episode_id,),
+            )}
+        payload = json.loads(row["features"])
+        models = ((index.key, index.encoder), (index.isc21_key, index.isc21_encoder))
+        samples = {
+            key: index.decode_reference(encoder, episode_id, row["filename"], payload)
+            for key, encoder in models if encoder is not None and key not in indexed
+        }
+        return payload["sha256"], samples
+
+    def _sync_index(self, episode_id, *, rebuild, include_embeddings, source_hash=None, decoded=None):
+        index = self.vector_index
         with self.index_lock:
-            created = index.initialize()
+            self._initialize_visual_index()
             targets = [(index.binary_key, None)]
             if include_embeddings and index.sscd_name:
                 targets.append((index.key, index.add_embeddings))
@@ -152,9 +191,9 @@ class ReferenceLibrary:
                 targets.append((index.isc21_key, index.add_isc21_embeddings))
             updated = set()
             with closing(self.connect()) as reader, closing(self.connect()) as writer:
-                if created or rebuild:
+                if rebuild:
                     with writer:
-                        for key in index.created_keys | ({key for key, _ in targets} if rebuild else set()):
+                        for key, _ in targets:
                             writer.execute("DELETE FROM visual_indexed_episode WHERE index_key = ?", (key,))
                 asset_column = ", (SELECT asset_id FROM video_episodes WHERE public_id = r.id) AS asset_id" if self.storage else ""
                 sql = f"""
@@ -171,6 +210,8 @@ class ReferenceLibrary:
                         asset = {"asset_id": row["asset_id"]} if self.storage else {}
                         payload = json.loads(row["features"])
                         if add_embeddings is not None:
+                            if decoded is not None and key in decoded and payload["sha256"] == source_hash:
+                                asset["decoded"] = decoded[key]
                             if not add_embeddings(row["id"], row["filename"], payload, **asset) and payload["frames"]:
                                 continue
                         else:

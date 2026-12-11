@@ -453,6 +453,10 @@ async function openCatalog(restoreScroll = false, force = false) {
     }
   } catch (error) {
     if (version !== catalogVersion) return;
+    if (detailOpen && error.status === 404) {
+      history.replaceState(history.state, "", catalogURL({ series: null }));
+      return openCatalog(restoreScroll);
+    }
     catalogCurrent = null;
     const target = detailOpen ? catalogDetail : el("catalog-state");
     if (!detailOpen) el("library-grid").replaceChildren();

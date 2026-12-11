@@ -43,6 +43,8 @@ def _parser() -> argparse.ArgumentParser:
     index = subparsers.add_parser("index-visual", help="populate the configured Milvus collections from the reference library")
     index.add_argument("--rebuild", action="store_true", help="upsert all reference frames even if previously indexed")
     index.add_argument("--offline-media", action="store_true", help="read indexed source frames from the offline media disk")
+    index.add_argument("--fuse-isc21-mps", action="store_true",
+                       help="fuse ISC21 convolutions and batch normalization on MPS during indexing; FP32 rounding may differ")
     subparsers.add_parser("migrate-storage", help="copy the local catalog, completed media and reports to MySQL and S3")
     streams = subparsers.add_parser("import-reference-streams", help="import episode M3U8 URLs from the source catalog CSV")
     streams.add_argument("csv", type=Path)
@@ -110,7 +112,8 @@ def main(argv: list[str] | None = None) -> int:
                               "text_backend": index.lexical_backend + ("+bge" if index.encoder else ""),
                               "bge_vector_store": "milvus" if index.vector_index else None}
             else:
-                index = MilvusFrameIndex.from_env(jobs, asset_locations=storage is not None)
+                index = MilvusFrameIndex.from_env(jobs, asset_locations=storage is not None,
+                                                  fuse_isc21_mps=args.fuse_isc21_mps)
                 if index is None:
                     raise ValueError("请配置 MILVUS_URI")
                 library = ReferenceLibrary(path, index, storage=storage, prefer_hls=not args.offline_media)

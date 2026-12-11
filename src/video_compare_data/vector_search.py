@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from itertools import islice
 from pathlib import Path
 
-from .sscd import ISC21Encoder, SSCDEncoder
+from .sscd import DecodedFrames, ISC21Encoder, SSCDEncoder
 
 
 MAX_DHASH_DISTANCE = 9
@@ -65,6 +65,7 @@ class MilvusFrameIndex:
         self.client = None
         self.encoder = None
         self.isc21_encoder = None
+        self.fuse_isc21_mps = False
         self.sscd_name = None
         self.isc21_name = None
         self.isc21_key = ""
@@ -73,7 +74,7 @@ class MilvusFrameIndex:
         self.created_keys = set()
 
     @classmethod
-    def from_env(cls, jobs_dir: Path, *, asset_locations: bool = False):
+    def from_env(cls, jobs_dir: Path, *, asset_locations: bool = False, fuse_isc21_mps: bool = False):
         uri = os.getenv("MILVUS_URI")
         if os.getenv("SSCD_MODEL") and not uri:
             raise ValueError("配置 SSCD_MODEL 时需同时配置 MILVUS_URI")
@@ -83,6 +84,7 @@ class MilvusFrameIndex:
             return None
         index = cls(uri, jobs_dir)
         index.asset_locations = asset_locations
+        index.fuse_isc21_mps = fuse_isc21_mps
         if asset_locations:
             index.binary_name += "_asset"
         return index
@@ -92,13 +94,21 @@ class MilvusFrameIndex:
             return False
         from pymilvus import DataType, MilvusClient
 
+        if self.fuse_isc21_mps and not self.isc21_model_path:
+            raise ValueError("ISC21 MPS 融合需要配置 ISC21_MODEL")
         if self.model_path and self.encoder is None:
             self.encoder = SSCDEncoder(Path(self.model_path))
             self.sscd_name = self.prefix + "_sscd_" + self.encoder.version
             if self.asset_locations:
                 self.sscd_name += "_asset"
         if self.isc21_model_path and self.isc21_encoder is None:
-            self.isc21_encoder = ISC21Encoder(Path(self.isc21_model_path))
+            encoder = ISC21Encoder(Path(self.isc21_model_path))
+            if self.fuse_isc21_mps:
+                if encoder.device != "mps":
+                    raise ValueError("ISC21 MPS 融合需要 ISC21_DEVICE=mps")
+                # Folding changes FP32 rounding, so this optimization requires explicit opt-in.
+                encoder.model = encoder.torch.jit.freeze(encoder.model, optimize_numerics=True)
+            self.isc21_encoder = encoder
             self.isc21_name = self.prefix + "_isc21_" + self.isc21_encoder.version
             if self.asset_locations:
                 self.isc21_name += "_asset"
@@ -177,15 +187,26 @@ class MilvusFrameIndex:
         binary = ((frame["timestamp_s"], value) for frame, value in fingerprint_values(frames, "dhash64"))
         self._upsert(self.binary_name, episode_id, binary, asset_id)
 
-    def add_embeddings(self, episode_id: str, filename: str, payload: dict, *, asset_id: int | None = None) -> int:
-        return self._add_model_embeddings(self.sscd_name, self.encoder, episode_id, filename, payload, asset_id)
+    def add_embeddings(self, episode_id: str, filename: str, payload: dict, *, asset_id: int | None = None,
+                       decoded: DecodedFrames | None = None) -> int:
+        return self._add_model_embeddings(self.sscd_name, self.encoder, episode_id, filename, payload, asset_id, decoded)
 
-    def add_isc21_embeddings(self, episode_id: str, filename: str, payload: dict, *, asset_id: int | None = None) -> int:
-        return self._add_model_embeddings(self.isc21_name, self.isc21_encoder, episode_id, filename, payload, asset_id)
+    def add_isc21_embeddings(self, episode_id: str, filename: str, payload: dict, *, asset_id: int | None = None,
+                             decoded: DecodedFrames | None = None) -> int:
+        return self._add_model_embeddings(self.isc21_name, self.isc21_encoder, episode_id, filename, payload, asset_id,
+                                          decoded)
 
-    def _add_model_embeddings(self, collection, encoder, episode_id, filename, payload, asset_id) -> int:
-        media = {"resolve_source": self.resolve_source} if self.resolve_source else {}
-        vectors = encoder.encode(self.jobs_dir / episode_id, filename, payload["frames"], payload["fps"], **media)
+    def decode_reference(self, encoder: SSCDEncoder, episode_id: str, filename: str, payload: dict) -> DecodedFrames:
+        return encoder.decode(self.jobs_dir / episode_id, filename, payload["frames"], payload["fps"],
+                              resolve_source=self.resolve_source)
+
+    def _add_model_embeddings(self, collection, encoder, episode_id, filename, payload, asset_id, decoded) -> int:
+        job = self.jobs_dir / episode_id
+        if decoded is None:
+            media = {"resolve_source": self.resolve_source} if self.resolve_source else {}
+            vectors = encoder.encode(job, filename, payload["frames"], payload["fps"], **media)
+        else:
+            vectors = encoder.encode_decoded(job, decoded)
         return self._upsert(collection, episode_id, vectors, asset_id)
 
     def _upsert(self, name, episode_id, vectors, asset_id):

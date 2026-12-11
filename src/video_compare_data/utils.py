@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -29,6 +30,11 @@ def run_command(
     text: bool = True,
     check: bool = True,
 ) -> subprocess.CompletedProcess:
+    options = {}
+    if sys.platform == "darwin" and (executable := shutil.which(argv[0])):
+        # Python 3.12 on macOS only takes its posix_spawn path with an explicit executable
+        # and close_fds=False. A fork can deadlock before exec when gRPC threads are active.
+        options.update(executable=os.path.abspath(executable), close_fds=False)
     try:
         completed = subprocess.run(
             argv,
@@ -38,6 +44,7 @@ def run_command(
             text=text,
             timeout=timeout_s,
             check=False,
+            **options,
         )
     except FileNotFoundError as exc:
         raise ToolNotFoundError(f"required command not found: {argv[0]}") from exc

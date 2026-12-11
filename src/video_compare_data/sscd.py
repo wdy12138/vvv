@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -36,6 +37,12 @@ def _crop_and_fit_frame(image, size: int):
     canvas = Image.new("RGB", (size, size), _MODEL_MEAN_RGB)
     canvas.paste(fitted, ((size - fitted.width) // 2, (size - fitted.height) // 2))
     return canvas
+
+
+@dataclass(frozen=True)
+class DecodedFrames:
+    timestamps: list[float]
+    pixels: bytes | bytearray
 
 
 class SSCDEncoder:
@@ -80,9 +87,14 @@ class SSCDEncoder:
 
     def encode(self, job: Path, filename: str, frames: list[dict], fps: float, *, query: bool = False,
                resolve_source=None, video_path: Path | None = None):
+        decoded = self.decode(job, filename, frames, fps, query=query, resolve_source=resolve_source, video_path=video_path)
+        yield from self.encode_decoded(job, decoded, query=query)
+
+    def decode(self, job: Path, filename: str, frames: list[dict], fps: float, *, query: bool = False,
+               resolve_source=None, video_path: Path | None = None) -> DecodedFrames:
         if not frames:
-            return
-        selected = frames[::self.frame_stride]
+            return DecodedFrames([], b"")
+        timestamps = [frame["timestamp_s"] for frame in frames[::self.frame_stride]]
         sample_size = self.image_size * 2 if self.crop_and_fit else self.image_size
         with tempfile.TemporaryDirectory(prefix=f"video-{self.label.lower()}-") as scratch:
             workspace = Path(scratch)
@@ -94,7 +106,7 @@ class SSCDEncoder:
                     source = resolve_source(job, workspace / "source") or source
                 if not query and not source.is_file():
                     logger.warning("分集 %s 缺少原片或帧图，向量索引仅保留 dHash", job.name)
-                    return
+                    return DecodedFrames([], b"")
                 ffmpeg = FFmpegService(AnalysisConfig.from_env())
                 try:
                     paths, raw = self._extract_samples(ffmpeg, source, workspace / "frames", fps, len(frames), sample_size)
@@ -104,36 +116,43 @@ class SSCDEncoder:
                     logger.warning("%s 抽帧失败，重试一次 job=%s: %s", self.label, job.name, exc)
                     paths, raw = self._extract_samples(ffmpeg, source, workspace / "frames-retry", fps, len(frames),
                                                        sample_size)
-            rotations = range(self.query_rotations if query else 1)
-            inference_s = 0.0
-            for start_index in range(0, len(selected), self.batch_size):
-                chunk = selected[start_index:start_index + self.batch_size]
-                if raw is None:
-                    block = bytearray()
-                    for path in paths[start_index*self.frame_stride:(start_index+len(chunk))*self.frame_stride:self.frame_stride]:
-                        with self.image.open(path) as image:
-                            block.extend(image.convert("RGB").resize((self.image_size, self.image_size), self.image.Resampling.BILINEAR).tobytes())
-                elif self.crop_and_fit:
-                    frame_bytes = sample_size ** 2 * 3
-                    block = bytearray()
-                    for index in range(start_index, start_index + len(chunk)):
-                        offset = index * frame_bytes
-                        frame = self.image.frombytes("RGB", (sample_size, sample_size), raw[offset:offset + frame_bytes])
-                        block.extend(_crop_and_fit_frame(frame, self.image_size).tobytes())
-                else:
-                    frame_bytes = self.image_size ** 2 * 3
-                    block = bytearray(memoryview(raw)[start_index*frame_bytes:(start_index+len(chunk))*frame_bytes])
-                pixels = self.torch.frombuffer(block, dtype=self.torch.uint8).reshape(-1, self.image_size, self.image_size, 3).permute(0, 3, 1, 2)
-                start = perf_counter()
-                for angle in rotations:
-                    views = pixels.rot90(angle, (-2, -1)) if angle else pixels
-                    vectors = self._infer(views)
-                    yield from zip((frame["timestamp_s"] for frame in chunk), vectors)
-                inference_s += perf_counter()-start
-            logging.getLogger("uvicorn.error").info(
-                "%s %s job=%s device=%s embeddings=%d inference_s=%.3f", self.label,
-                "query" if query else "reference", job.name, self.device, len(selected) * len(rotations), inference_s,
-            )
+            if raw is not None and not self.crop_and_fit:
+                return DecodedFrames(timestamps, raw)
+            pixels = bytearray()
+            if raw is None:
+                size = (self.image_size, self.image_size)
+                for path in paths[:len(frames):self.frame_stride]:
+                    with self.image.open(path) as image:
+                        pixels.extend(image.convert("RGB").resize(size, self.image.Resampling.BILINEAR).tobytes())
+            else:
+                frame_bytes = sample_size ** 2 * 3
+                for offset in range(0, len(timestamps) * frame_bytes, frame_bytes):
+                    frame = self.image.frombytes("RGB", (sample_size, sample_size), raw[offset:offset + frame_bytes])
+                    pixels.extend(_crop_and_fit_frame(frame, self.image_size).tobytes())
+            return DecodedFrames(timestamps, pixels)
+
+    def encode_decoded(self, job: Path, decoded: DecodedFrames, *, query: bool = False):
+        if not decoded.timestamps:
+            return
+        rotations = range(self.query_rotations if query else 1)
+        frame_bytes = self.image_size ** 2 * 3
+        samples = memoryview(decoded.pixels)
+        inference_s = 0.0
+        for start_index in range(0, len(decoded.timestamps), self.batch_size):
+            chunk = decoded.timestamps[start_index:start_index + self.batch_size]
+            block = bytearray(samples[start_index * frame_bytes:(start_index + len(chunk)) * frame_bytes])
+            pixels = self.torch.frombuffer(block, dtype=self.torch.uint8).reshape(
+                -1, self.image_size, self.image_size, 3,
+            ).permute(0, 3, 1, 2)
+            start = perf_counter()
+            for angle in rotations:
+                views = pixels.rot90(angle, (-2, -1)) if angle else pixels
+                yield from zip(chunk, self._infer(views))
+            inference_s += perf_counter() - start
+        logging.getLogger("uvicorn.error").info(
+            "%s %s job=%s device=%s embeddings=%d inference_s=%.3f", self.label,
+            "query" if query else "reference", job.name, self.device, len(decoded.timestamps) * len(rotations), inference_s,
+        )
 
     def _extract_samples(self, ffmpeg: FFmpegService, source: Path, output_dir: Path, fps: float,
                          frame_count: int, sample_size: int) -> tuple[list[Path], bytes | None]:
@@ -166,11 +185,14 @@ class SSCDEncoder:
 
 class ISC21Encoder(SSCDEncoder):
     label = "ISC21"
-    batch_size = 4
     query_rotations = 1
 
     def __init__(self, model_path: Path):
         self.device = os.getenv("ISC21_DEVICE", os.getenv("SSCD_DEVICE", "cpu"))
+        batch_size = os.getenv("ISC21_BATCH_SIZE", "4")
+        if batch_size not in {"4", "8", "16"}:
+            raise ValueError("ISC21_BATCH_SIZE 必须为 4、8 或 16")
+        self.batch_size = int(batch_size)
         self.image_size = 512
         self.dimensions = 256
         self.frame_stride = int(os.getenv("SSCD_FRAME_STRIDE", "1"))
