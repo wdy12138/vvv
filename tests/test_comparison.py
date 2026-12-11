@@ -116,6 +116,33 @@ class ComparisonTest(unittest.TestCase):
             index.add_binary.assert_called_once()
             index.add_embeddings.assert_called_once()
 
+    def test_visual_candidates_keep_exact_matches_and_full_library_scope(self):
+        index = Mock(binary_key="dhash", sscd_name=None)
+        index.initialize.return_value = False
+        points = [{"query_s": t, "reference_s": t, "distance": .04} for t in range(3)]
+        index.find.return_value = {ref: {"sscd": points} for ref in ("candidate", "query", "retired")}
+        manifest = {
+            "source": {"filename": "video.mp4", "sha256": "same"},
+            "media": {"duration_s": 3},
+            "visual": {"sampling_fps": 1, "frames": [{"timestamp_s": t} for t in range(3)]},
+            "text_timeline": [],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            library = ReferenceLibrary(Path(root) / "catalog.sqlite3", index)
+            library.add("exact", "原剧", "1", manifest)
+            library.add("query", "原剧", "2", manifest)
+            candidate = manifest | {"source": manifest["source"] | {"sha256": "other"}}
+            library.add("candidate", "原剧", "3", candidate)
+            library.add("text-only", "原剧", "4", candidate | {
+                "visual": {"sampling_fps": 1, "frames": []},
+                "text_timeline": [{"start_s": 0, "end_s": 3, "text": "测试原创字幕", "source": "ocr"}],
+            })
+
+            report = library.compare(manifest, "query", visual_only=True)
+            self.assertEqual(report["scope"], {"episodes": 3, "visual": 2, "text": 1})
+            self.assertEqual([(hit["reference_video"]["id"], hit["kinds"]) for hit in report["hits"]],
+                             [("exact", ["identical"]), ("candidate", ["sscd"])])
+
     def test_sscd_stride_retains_sample_interval_in_match_bounds(self):
         query = {"sha256": "query", "fps": 2, "duration_s": 5, "text": []}
         reference = query | {"sha256": "ref", "duration_s": 50}
@@ -265,8 +292,7 @@ class ComparisonTest(unittest.TestCase):
         verifier = CropVerifier(None)
 
         def describe(image):
-            points, descriptors = verifier.detector.detectAndCompute(image, None)
-            return points, descriptors, image.shape
+            return verifier._describe(image)
 
         self.assertGreaterEqual(verifier._inliers(describe(query), describe(reference)), 10)
         self.assertEqual(verifier._inliers(describe(query), describe(scene(2))), 0)

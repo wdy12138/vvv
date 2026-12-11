@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 from math import ceil, floor, isfinite
 from pathlib import Path
 from statistics import median
@@ -8,6 +9,17 @@ from statistics import median
 
 SHORT_MATCH_STEP = .25
 SHORT_MATCH_WINDOW_SLOTS = 8
+
+
+@lru_cache(maxsize=256)
+def _sift_features(shape: tuple[int, int], pixels: bytes):
+    import cv2
+    import numpy as np
+
+    # Exact grayscale pixels also identify the same frame across different queries.
+    gray = np.frombuffer(pixels, dtype=np.uint8).reshape(shape)
+    points, descriptors = cv2.SIFT_create(nfeatures=320).detectAndCompute(gray, None)
+    return points, descriptors, shape
 
 
 @contextmanager
@@ -29,7 +41,6 @@ class CropVerifier:
 
         self.cv = cv2
         self.query = query
-        self.detector = cv2.SIFT_create(nfeatures=320)
         self.matcher = cv2.BFMatcher(cv2.NORM_L2)
         self.query_features = {}
         self.short_query_features = {}
@@ -44,8 +55,7 @@ class CropVerifier:
         return gray
 
     def _describe(self, gray):
-        points, descriptors = self.detector.detectAndCompute(gray, None)
-        return points, descriptors, gray.shape
+        return _sift_features(gray.shape, gray.tobytes())
 
     def _features(self, capture, seconds: float, cache: dict):
         time_key = round(seconds, 3)

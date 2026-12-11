@@ -96,6 +96,7 @@ class ReferenceLibrary:
                     PRIMARY KEY (index_key, episode_id)
                 )
             """)
+            db.execute("CREATE INDEX IF NOT EXISTS reference_video_source_hash_idx ON reference_video(source_hash)")
 
     def connect(self):
         if self.storage is not None:
@@ -287,6 +288,21 @@ class ReferenceLibrary:
         report["hits"] = hits[:100]
         return report
 
+    def _visual_reference_rows(self, db, columns, job_id, source_hash, candidates):
+        rows = {}
+        if source_hash:
+            rows.update((row["id"], row) for row in db.execute(
+                f"SELECT {columns} FROM reference_video WHERE source_hash = ? AND id != ?", (source_hash, job_id),
+            ))
+        ids = sorted(candidates.keys() - rows.keys() - {job_id})
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            slots = ",".join("?" for _ in batch)
+            rows.update((row["id"], row) for row in db.execute(
+                f"SELECT {columns} FROM reference_video WHERE id IN ({slots})", batch,
+            ))
+        return [rows[episode] for episode in sorted(rows)]
+
     def _compare_query(self, query: dict, job_id: str, filename: str, *, audit_lexical: bool = False,
                        video_path: Path | None = None, index_ready: bool = False) -> dict:
         candidates = None
@@ -358,10 +374,21 @@ class ReferenceLibrary:
         load_text = bool(query["text"]) and text_candidates is None
         if candidates is not None and load_text:
             columns += ", text_features"
-        with closing(self.connect()) as db:
-            for row in db.execute(
-                f"SELECT {columns} FROM reference_video WHERE id != ? ORDER BY id", (job_id,),
-            ):
+        visual_candidates_only = candidates is not None and not query["text"] and not audit_lexical
+        with closing(self.connect()) as db, db:
+            if visual_candidates_only:
+                if self.storage is None:
+                    db.execute("BEGIN")
+                scope = db.execute(
+                    "SELECT COUNT(*) AS episodes, COUNT(CASE WHEN frame_count != 0 THEN 1 END) AS visual_count, "
+                    "COUNT(CASE WHEN text_count != 0 THEN 1 END) AS text_count "
+                    "FROM reference_video WHERE id != ?", (job_id,),
+                ).fetchone()
+                total, visual, text = scope["episodes"], scope["visual_count"], scope["text_count"]
+                rows = self._visual_reference_rows(db, columns, job_id, query["sha256"], candidates)
+            else:
+                rows = db.execute(f"SELECT {columns} FROM reference_video WHERE id != ? ORDER BY id", (job_id,))
+            for row in rows:
                 reference = json.loads(row["features"]) if candidates is None else {
                     "sha256": row["source_hash"], "duration_s": row["duration_s"],
                     "fps": row["sampling_fps"],
@@ -369,12 +396,15 @@ class ReferenceLibrary:
                 }
                 if self.text_sources is not None:
                     reference["text"] = [cue for cue in reference["text"] if cue.get("source") in self.text_sources]
-                total += 1
-                visual += bool(row["frame_count"])
-                text += bool(row["text_count"])
+                if not visual_candidates_only:
+                    total += 1
+                    visual += bool(row["frame_count"])
+                    text += bool(row["text_count"])
                 descriptor = {key: row[key] for key in ("id", "title", "episode")}
                 anchors = None if candidates is None else candidates.get(row["id"], {})
-                text_groups = text_candidates.get(row["id"], []) if text_candidates is not None else None
+                text_groups = [] if visual_candidates_only else (
+                    text_candidates.get(row["id"], []) if text_candidates is not None else None
+                )
                 hits.extend(compare_reference(query, reference, descriptor, anchors=anchors, text_groups=text_groups))
                 if audit_lexical:
                     shadow_hits.extend(compare_reference(query, reference, descriptor, anchors=anchors,
