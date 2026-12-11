@@ -89,14 +89,14 @@ class MilvusFrameIndex:
             index.binary_name += "_asset"
         return index
 
-    def initialize(self) -> bool:
+    def initialize(self, *, isc21_only: bool = False) -> bool:
         if self.client is not None:
             return False
         from pymilvus import DataType, MilvusClient
 
-        if self.fuse_isc21_mps and not self.isc21_model_path:
-            raise ValueError("ISC21 MPS 融合需要配置 ISC21_MODEL")
-        if self.model_path and self.encoder is None:
+        if (isc21_only or self.fuse_isc21_mps) and not self.isc21_model_path:
+            raise ValueError("请配置 ISC21_MODEL")
+        if not isc21_only and self.model_path and self.encoder is None:
             self.encoder = SSCDEncoder(Path(self.model_path))
             self.sscd_name = self.prefix + "_sscd_" + self.encoder.version
             if self.asset_locations:
@@ -117,9 +117,11 @@ class MilvusFrameIndex:
             db_name=os.getenv("MILVUS_DB", "default"), timeout=8,
         )
         created = set()
-        collections = [(self.binary_name, DataType.BINARY_VECTOR, 64, "HAMMING", self.binary_type)]
-        if self.sscd_name:
-            collections.append((self.sscd_name, DataType.FLOAT_VECTOR, self.encoder.dimensions, "COSINE", "HNSW"))
+        collections = []
+        if not isc21_only:
+            collections.append((self.binary_name, DataType.BINARY_VECTOR, 64, "HAMMING", self.binary_type))
+            if self.sscd_name:
+                collections.append((self.sscd_name, DataType.FLOAT_VECTOR, self.encoder.dimensions, "COSINE", "HNSW"))
         if self.isc21_name:
             collections.append((self.isc21_name, DataType.FLOAT_VECTOR, self.isc21_encoder.dimensions, "COSINE", "HNSW"))
         try:

@@ -100,6 +100,8 @@ asr:
 
 ISC21 使用 MPS 补建时，可在 `index-visual` 加上 `--fuse-isc21-mps`，融合卷积与批归一化以缩短推理时间。此选项默认关闭，开启后向量可能出现微小的 FP32 舍入差异。
 
+已有 dHash 和 SSCD 索引时，使用 `video-data index-isc21` 只补缺失的 ISC21 索引。命令使用现有参考库、模型和原片配置，优先读取登记的原片，完成标记支持中断后续跑。续跑沿用原库的 `MILVUS_URI`、`MILVUS_DB`、`MILVUS_COLLECTION_PREFIX`、`ISC21_MODEL` 和 `SSCD_FRAME_STRIDE`。Apple Silicon 可用 `ISC21_DEVICE=mps video-data index-isc21 --fuse-isc21-mps` 开启同一项 MPS 优化。
+
 ## Milvus 视觉索引
 
 下载官方 `sscd_disc_mixup` TorchScript 权重到本地。Docker 模式把 Milvus 数据写入独立卷，参考库继续使用 `./data`。

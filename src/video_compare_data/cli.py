@@ -11,6 +11,7 @@ from . import config as release_config
 from .comparison import ReferenceLibrary
 from .config import AnalysisConfig, ServiceConfig, load_config
 from .hls import read_episode_streams
+from .isc21_backfill import backfill_isc21
 from .pipeline import VideoAnalysisPipeline
 from .storage import RemoteStorage
 from .text_search import TextIndex
@@ -45,6 +46,9 @@ def _parser() -> argparse.ArgumentParser:
     index.add_argument("--offline-media", action="store_true", help="read indexed source frames from the offline media disk")
     index.add_argument("--fuse-isc21-mps", action="store_true",
                        help="fuse ISC21 convolutions and batch normalization on MPS during indexing; FP32 rounding may differ")
+    isc21 = subparsers.add_parser("index-isc21", help="backfill missing ISC21 vectors in the existing reference library")
+    isc21.add_argument("--fuse-isc21-mps", action="store_true",
+                       help="fuse ISC21 convolutions and batch normalization on MPS during indexing; FP32 rounding may differ")
     subparsers.add_parser("migrate-storage", help="copy the local catalog, completed media and reports to MySQL and S3")
     streams = subparsers.add_parser("import-reference-streams", help="import episode M3U8 URLs from the source catalog CSV")
     streams.add_argument("csv", type=Path)
@@ -72,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps({"ok": True} | result))
         return 0
-    if args.command in {"index-visual", "index-text", "migrate-storage", "compare-text"}:
+    if args.command in {"index-visual", "index-isc21", "index-text", "migrate-storage", "compare-text"}:
         try:
             jobs = ServiceConfig.from_env().jobs_dir
             storage = RemoteStorage.from_env()
@@ -116,8 +120,11 @@ def main(argv: list[str] | None = None) -> int:
                                                   fuse_isc21_mps=args.fuse_isc21_mps)
                 if index is None:
                     raise ValueError("请配置 MILVUS_URI")
-                library = ReferenceLibrary(path, index, storage=storage, prefer_hls=not args.offline_media)
-                count = library.sync_index(rebuild=args.rebuild)
+                if args.command == "index-isc21":
+                    count = backfill_isc21(index, path, storage)
+                else:
+                    library = ReferenceLibrary(path, index, storage=storage, prefer_hls=not args.offline_media)
+                    count = library.sync_index(rebuild=args.rebuild)
                 result = {"indexed_episodes": count}
             print(json.dumps({"ok": True} | result))
         except Exception as exc:
