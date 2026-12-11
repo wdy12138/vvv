@@ -126,8 +126,9 @@ progress { accent-color: var(--accent); }
   .studio-header-inner { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; }
   .studio-brand { min-height: 49px; width: fit-content; }
   .brand-mark { width: 28px; height: 28px; }
-  .studio-nav { grid-column: 1 / -1; grid-row: 2; gap: 6px; }
-  .studio-nav a { min-height: 43px; padding-inline: 10px; }
+  .studio-nav { grid-column: 1 / -1; grid-row: 2; gap: 3px; overflow-x: auto; }
+  .studio-nav a { min-height: 43px; padding-inline: 8px; }
+  .studio-nav .studio-icon { display: none; }
   .health { grid-column: 2; grid-row: 1; justify-self: end; }
   .intro { padding: 28px 0 20px; }
   .button.small { min-height: 40px; }

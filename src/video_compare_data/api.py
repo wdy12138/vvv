@@ -721,6 +721,28 @@ def create_app():
             raise HTTPException(status_code=404, detail="artifact not found")
         return FileResponse(path)
 
+    from .assessment import register_assessment
+
+    def run_assessment_job(source: Path, job_id: str):
+        root = service.jobs_dir / job_id
+        _run_job(source, root / "output", root / "status.json", job_id, library, None)
+
+    def assessment_reference_id(episode_id: str):
+        with closing(library.connect()) as db:
+            row = db.execute(
+                "SELECT s.metadata, s.title FROM reference_video v "
+                "JOIN library_series s ON s.id = v.series_id WHERE v.id = ?", (episode_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        title = row["title"]
+        return json.loads(row["metadata"]).get("source_id") or (title if title.isascii() and title.isdecimal() else None)
+
+    register_assessment(
+        app, web_dir=web_dir, jobs_dir=service.jobs_dir, max_video_bytes=service.max_upload_bytes,
+        safe_filename=_safe_filename, run_job=run_assessment_job, read_report=_comparison_report,
+        reference_metadata=assessment_reference_id,
+    )
     return app
 
 

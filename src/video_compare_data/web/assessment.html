@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>视频查重考核</title>
+  <link rel="stylesheet" href="/console-assets/shell.css?v=7">
+  <link rel="stylesheet" href="/console-assets/workbench.css?v=8">
+  <link rel="stylesheet" href="/console-assets/assessment.css?v=1">
+  <script src="/console-assets/assessment.js?v=1" defer></script>
+</head>
+<body class="studio">
+  <header class="studio-header"><div class="wrap studio-header-inner">
+    <a class="studio-brand" href="/"><span class="brand-mark"><span class="studio-icon icon-movie" aria-hidden="true"></span></span>视频查重</a>
+    <nav class="studio-nav" aria-label="主导航">
+      <a href="/"><span class="studio-icon icon-scan" aria-hidden="true"></span>查重工作台</a>
+      <a href="/#library"><span class="studio-icon icon-library" aria-hidden="true"></span>短剧库</a>
+      <a id="nav-full" href="/assessment/full">全量考核</a>
+      <a id="nav-single" href="/assessment/single">单级考核</a>
+    </nav>
+    <span id="health" class="health" role="status">正在连接</span>
+  </div></header>
+  <main class="wrap">
+    <section class="intro">
+      <h1 id="page-title">视频查重考核</h1>
+      <p id="page-description"></p>
+    </section>
+    <div class="overview">
+      <section class="panel upload-panel" aria-labelledby="upload-heading">
+        <header class="panel-head"><h2 id="upload-heading">提交待检视频</h2></header>
+        <form id="assessment-form">
+          <label id="level-field" class="assessment-level" hidden>考核等级
+            <select id="selected-level">
+              <option value="1">一级</option><option value="2">二级</option><option value="3">三级</option>
+              <option value="4">四级</option><option value="5">五级</option>
+            </select>
+          </label>
+          <div id="assessment-drop" class="drop">
+            <span class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span>
+            <div class="drop-file"><strong id="selection">拖放待检视频或 ZIP</strong><p id="input-hint"></p></div>
+            <div class="assessment-inputs">
+              <button class="button" type="button" id="pick-folder">选择文件夹</button>
+              <button class="button" type="button" id="pick-files">选择文件</button>
+            </div>
+            <input id="folders" type="file" webkitdirectory multiple hidden>
+            <input id="files" type="file" accept=".mp4,.zip,.json" multiple hidden>
+          </div>
+          <div class="upload-footer">
+            <p id="form-status" aria-live="polite">等待提交</p>
+            <button class="button primary" id="start-assessment" type="submit" disabled>开始考核</button>
+          </div>
+          <progress id="upload-progress" max="100" aria-label="上传进度" hidden></progress>
+        </form>
+        <p id="form-error" class="error" role="alert" hidden></p>
+      </section>
+      <section class="panel scope-panel" aria-labelledby="scope-title">
+        <header class="panel-head"><div><h2 id="scope-title">检索范围</h2><p id="scope-summary">正在读取短剧库</p></div><a class="button small" href="/#library">查看短剧库</a></header>
+        <div class="scope-count"><strong id="scope-total">—</strong><span>个参考视频</span></div>
+        <div class="scope-bars">
+          <div><div><span>画面指纹</span><span id="visual-count">—</span></div><progress id="visual-progress" value="0" max="1" aria-label="画面指纹覆盖"></progress></div>
+        </div>
+      </section>
+    </div>
+    <section class="results" aria-labelledby="assessment-results">
+      <header class="section-head">
+        <div><h2 id="assessment-results">考核结果</h2><p id="batch-status" aria-live="polite">提交后可查看各级进度和查重结果。</p></div>
+        <a id="answer-card" class="button primary" download hidden>下载 Excel 答题卡</a>
+      </header>
+      <div id="grade-progress" class="assessment-grades"></div>
+      <div id="batch-empty" class="panel empty">等待开始考核</div>
+      <p id="batch-warning" class="notice assessment-notice" role="status" hidden></p>
+      <div id="sample-table" class="panel assessment-table" hidden>
+        <table>
+          <thead><tr><th scope="col">样片</th><th scope="col">等级</th><th scope="col">状态</th><th scope="col">首条命中的原片</th><th scope="col">双侧时段</th><th scope="col">复核</th></tr></thead>
+          <tbody id="sample-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
