@@ -3,10 +3,11 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 from video_compare_data.comparison import (
-    ReferenceLibrary, _deduplicate_comparison_hits, _score_short_match, _timed_chains, compare_reference,
+    ReferenceLibrary, _deduplicate_comparison_hits, _rank_visual_hits, _score_short_match, _timed_chains, compare_reference,
 )
 from video_compare_data.errors import CommandError
 from video_compare_data.sscd import SSCDEncoder, _crop_and_fit_frame
@@ -115,6 +116,36 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual(library.sync_index(), 1)
             index.add_binary.assert_called_once()
             index.add_embeddings.assert_called_once()
+
+    def test_binary_index_prepares_once_and_retries_new_episode_without_rescanning(self):
+        index = Mock(binary_key="dhash", sscd_name=None)
+        index.initialize.return_value = False
+        index.find.return_value = {}
+        manifest = {
+            "source": {"filename": "video.mp4", "sha256": "same"},
+            "media": {"duration_s": 3},
+            "visual": {"sampling_fps": 2, "frames": [{"timestamp_s": 0}]},
+            "text_timeline": [],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            library = ReferenceLibrary(Path(root) / "catalog.sqlite3", index)
+            library.add("first", "参考剧", "1", manifest)
+            with patch.object(library, "sync_index", wraps=library.sync_index) as sync:
+                self.assertEqual(library.prepare_binary_index(), 1)
+                self.assertEqual(library.compare(manifest, "query")["visual_backend"], "milvus")
+                self.assertEqual(library.compare(manifest, "query")["visual_backend"], "milvus")
+                sync.assert_called_once_with(include_embeddings=False)
+
+                library.add("second", "参考剧", "2", manifest)
+                sync.reset_mock()
+                index.add_binary.side_effect = [OSError("offline"), None]
+                with self.assertLogs("video_compare_data.comparison", level="ERROR"):
+                    self.assertEqual(library.compare(manifest, "query")["visual_backend"], "sqlite")
+                self.assertEqual(library.compare(manifest, "query")["visual_backend"], "milvus")
+                self.assertEqual(library.compare(manifest, "query")["visual_backend"], "milvus")
+                self.assertEqual(sync.call_count, 2)
+                sync.assert_called_with("second", include_embeddings=False)
+                self.assertEqual([c.args[0] for c in index.add_binary.call_args_list], ["first", "second", "second"])
 
     def test_visual_candidates_keep_exact_matches_and_full_library_scope(self):
         index = Mock(binary_key="dhash", sscd_name=None)
@@ -307,6 +338,20 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(_deduplicate_comparison_hits(hits),
                          [main, another_source, repeated_later, alternative_window])
 
+    def test_fusion_ranks_independent_segment_evidence_once_per_route(self):
+        def hit(kind, score, start):
+            return {"reference_video": {"id": "episode"}, "kinds": [kind], "score": score,
+                    "preview": {"duration_s": 2}, "query": {"start_s": start, "end_s": start + 2},
+                    "reference": {"start_s": start + 10, "end_s": start + 12}}
+
+        raw = [hit("visual", 86, 0), hit("mirror", 84, 0),
+               hit("sscd", 85, 2), hit("isc21", 80, 2)]
+        middle, intro = _rank_visual_hits(_deduplicate_comparison_hits(raw))
+        self.assertEqual(middle["route_scores"], {"sscd": 85, "isc21": 80})
+        self.assertEqual(intro["route_scores"], {"dhash": 86})
+        self.assertAlmostEqual(middle["rrf_score"], 2 / 61)
+        self.assertAlmostEqual(intro["rrf_score"], .5 / 61)
+
     def test_geometry_checks_a_scaled_crop_against_unrelated_content(self):
         try:
             import cv2
@@ -332,6 +377,65 @@ class ComparisonTest(unittest.TestCase):
         self.assertGreaterEqual(verifier._inliers(describe(query), describe(reference)), 10)
         self.assertEqual(verifier._inliers(describe(query), describe(scene(2))), 0)
 
+    def test_crop_verification_falls_back_when_window_timestamps_do_not_align(self):
+        try:
+            import cv2
+        except ImportError:
+            self.skipTest("optional visual-geometry dependency")
+
+        def capture(misaligned_frame=None):
+            video = Mock()
+            next_frame = 0
+
+            def seek(_, milliseconds):
+                nonlocal next_frame
+                next_frame = int(milliseconds / 250 + .5)
+                return True
+
+            def grab():
+                nonlocal next_frame
+                next_frame += 1
+                return True
+
+            def get(prop):
+                if prop == cv2.CAP_PROP_FPS:
+                    return 4
+                if prop == cv2.CAP_PROP_POS_FRAMES:
+                    return next_frame
+                return (next_frame - 1) * 250 + (100 if next_frame - 1 == misaligned_frame else 0)
+
+            def retrieve():
+                return True, next_frame - 1
+
+            def read():
+                grab()
+                return retrieve()
+
+            video.set.side_effect = seek
+            video.get.side_effect = get
+            video.grab.side_effect = grab
+            video.retrieve.side_effect = retrieve
+            video.read.side_effect = read
+            return video
+
+        chain = [{"query_s": 0, "reference_s": 4}, {"query_s": 3, "reference_s": 7}]
+        results = []
+        for bad_frame in (None, 18):
+            query, reference = capture(), capture(bad_frame)
+            verifier = CropVerifier(query)
+            verifier._gray_frame = verifier._describe = lambda frame: frame
+            verifier._inliers = lambda q, r: 24 if q + 16 == r else 0
+            results.append(verifier.verify(reference, chain, 1, query_duration=4, step=1))
+            self.assertEqual(query.set.call_count, 1)
+            query.read.assert_not_called()
+            if bad_frame is None:
+                self.assertEqual(reference.set.call_count, 1)
+                reference.read.assert_not_called()
+            else:
+                reference.read.assert_called()
+        self.assertEqual([p["reference_s"] for p in results[0]], [4, 5, 6, 7])
+        self.assertEqual(results[0], results[1])
+
     def test_milvus_indexes_original_bytes_and_returns_both_anchor_metrics(self):
         with tempfile.TemporaryDirectory() as root:
             index = MilvusFrameIndex("http://localhost:19530", Path(root))
@@ -352,19 +456,20 @@ class ComparisonTest(unittest.TestCase):
                 "vector": bytes.fromhex("0102030405060708"),
             }])
             entity = {"episode_id": "reference", "timestamp_s": 10.5}
-            index.client.search.side_effect = [
-                [[{"entity": entity, "distance": 9}]],
-                [[{"entity": entity, "distance": 10}]],
-                [[{"entity": entity, "distance": 1}]],
-            ]
+            def search(collection, *, data, **kwargs):
+                distance = 1 if collection == index.sscd_name else 9 if data[0].startswith(b"\x01") else 10
+                return [[{"entity": entity, "distance": distance}]]
+
+            index.client.search.side_effect = search
             anchors = index.find("query", "clip.mp4", payload)["reference"]
             self.assertEqual(set(anchors), {"visual", "sscd"})
             self.assertEqual(anchors["visual"][0]["distance"], 9)
             self.assertEqual(anchors["sscd"][0]["metric"], "cosine_distance")
             self.assertEqual(anchors["sscd"][0]["reference_s"], 10.5)
             requests = index.client.search.call_args_list
-            self.assertEqual(requests[1].kwargs["data"], [bytes.fromhex("0807060504030201")])
-            self.assertEqual(requests[2].kwargs["search_params"]["metric_type"], "COSINE")
+            self.assertIn([bytes.fromhex("0807060504030201")], [request.kwargs["data"] for request in requests])
+            sscd = next(request for request in requests if request.args[0] == index.sscd_name)
+            self.assertEqual(sscd.kwargs["search_params"]["metric_type"], "COSINE")
 
     def test_search_returns_separate_evidence_from_both_descriptor_models(self):
         with tempfile.TemporaryDirectory() as root:
@@ -375,15 +480,25 @@ class ComparisonTest(unittest.TestCase):
             index.isc21_encoder = Mock(frame_stride=2)
             index.encoder.encode.return_value = [(0., [1.] + [0.] * 511)]
             index.isc21_encoder.encode.return_value = [(0., [1.] + [0.] * 255)]
-            hit = {"entity": {"episode_id": "reference", "timestamp_s": 9}, "distance": .9}
-            index.client.search.side_effect = [[[hit]], [[hit]]]
+            ready = Barrier(3, timeout=3)
+
+            def search(collection, **kwargs):
+                ready.wait()
+                distance = 4 if collection == index.binary_name else .9
+                return [[{"entity": {"episode_id": "reference", "timestamp_s": 9}, "distance": distance}]]
+
+            index.client.search.side_effect = search
             searched = []
-            anchors = index.find("query", "clip.mp4", {"fps": 2, "duration_s": 10, "frames": [{"timestamp_s": 0}]},
-                                 searched_models=searched)["reference"]
+            retained = []
+            query = {"fps": 2, "duration_s": 10, "frames": [{"timestamp_s": 0, "dhash64": "0102030405060708"}]}
+            anchors = index.find("query", "clip.mp4", query, searched_models=searched, query_embeddings=retained)["reference"]
             self.assertEqual(searched, ["sscd", "isc21"])
-            self.assertEqual(set(anchors) & {"sscd", "isc21"}, {"sscd", "isc21"})
+            self.assertEqual(list(anchors)[:1], ["visual"])
+            self.assertEqual(set(anchors) & {"visual", "sscd", "isc21"}, {"visual", "sscd", "isc21"})
+            self.assertEqual(retained, index.encoder.encode.return_value)
             calls = index.client.search.call_args_list
-            self.assertEqual([(c.args[0],len(c.kwargs["data"][0])) for c in calls], [("sscd",512),("isc21",256)])
+            self.assertCountEqual([(c.args[0], len(c.kwargs["data"][0])) for c in calls],
+                                  [(index.binary_name, 8), ("sscd", 512), ("isc21", 256)])
 
     def test_query_retries_sscd_frame_extraction_once_before_dhash_fallback(self):
         rgb = bytes(224 * 224 * 3)
@@ -407,10 +522,11 @@ class ComparisonTest(unittest.TestCase):
                 encoder._infer = Mock(return_value=[[1.] + [0.] * 511])
                 index.encoder = encoder
                 entity = {"episode_id": "reference", "timestamp_s": 10.5}
-                index.client.search.side_effect = [
-                    [[{"entity": entity, "distance": 4}]],
-                    [[{"entity": entity, "distance": 1}]],
-                ]
+                def search(collection, **kwargs):
+                    distance = 4 if collection == index.binary_name else 1
+                    return [[{"entity": entity, "distance": distance}]]
+
+                index.client.search.side_effect = search
                 payload = {"fps": 2, "frames": [{"timestamp_s": 0, "dhash64": "0102030405060708"}]}
                 warnings = []
                 with patch("video_compare_data.sscd.FFmpegService") as ffmpeg:

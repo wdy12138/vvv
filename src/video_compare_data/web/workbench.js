@@ -142,7 +142,7 @@ function resultsState(description, empty) {
 
 function groupComparisonHits(hits) {
   const groups = [];
-  const ranked = hits.map((hit, index) => ({ hit, index })).sort((a, b) => b.hit.score - a.hit.score);
+  const ranked = hits.map((hit, index) => ({ hit, index }));
   for (const entry of ranked) {
     const { hit } = entry;
     const group = groups.find((entries) => entries.every(({ hit: other }) =>

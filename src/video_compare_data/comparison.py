@@ -55,6 +55,9 @@ class ReferenceLibrary:
         self.path = path
         self.vector_index = vector_index
         self.index_lock = Lock()
+        self._binary_prepare_lock = Lock()
+        self._binary_index_ready = False
+        self._pending_binary_jobs: set[str] = set()
         # Retain the current and next episode's decoded RGB without holding one copy per worker.
         self.index_decode_slots = BoundedSemaphore(2)
         self.text_index = text_index
@@ -140,6 +143,19 @@ class ReferenceLibrary:
                 if asset_id is None:
                     raise ValueError("入库视频缺少媒体资产")
                 db.execute("UPDATE video_episodes SET asset_id = ? WHERE public_id = ?", (asset_id, job_id))
+        if self.vector_index is not None:
+            with self.index_lock:
+                self._pending_binary_jobs.add(job_id)
+
+    def prepare_binary_index(self) -> int:
+        if self.vector_index is None or (self._binary_index_ready and not self._pending_binary_jobs):
+            return 0
+        with self._binary_prepare_lock:
+            if not self._binary_index_ready:
+                return self.sync_index(include_embeddings=False)
+            with self.index_lock:
+                pending = tuple(sorted(self._pending_binary_jobs))
+            return sum(self.sync_index(episode_id, include_embeddings=False) for episode_id in pending)
 
     def sync_index(self, episode_id: str | None = None, *, rebuild: bool = False, include_embeddings: bool = True,
                    predecode: bool = False) -> int:
@@ -159,6 +175,8 @@ class ReferenceLibrary:
     def _initialize_visual_index(self):
         index = self.vector_index
         if index.initialize() and index.created_keys:
+            if index.binary_key in index.created_keys:
+                self._binary_index_ready = False
             with closing(self.connect()) as db, db:
                 for key in index.created_keys:
                     db.execute("DELETE FROM visual_indexed_episode WHERE index_key = ?", (key,))
@@ -192,6 +210,7 @@ class ReferenceLibrary:
             updated = set()
             with closing(self.connect()) as reader, closing(self.connect()) as writer:
                 if rebuild:
+                    self._binary_index_ready = False
                     with writer:
                         for key, _ in targets:
                             writer.execute("DELETE FROM visual_indexed_episode WHERE index_key = ?", (key,))
@@ -220,6 +239,12 @@ class ReferenceLibrary:
                             insert = "INSERT IGNORE INTO" if self.storage else "INSERT OR IGNORE INTO"
                             writer.execute(insert + " visual_indexed_episode VALUES (?, ?)", (key, row["id"]))
                         updated.add(row["id"])
+                    if add_embeddings is None:
+                        if episode_id is None:
+                            self._pending_binary_jobs.clear()
+                            self._binary_index_ready = True
+                        else:
+                            self._pending_binary_jobs.discard(episode_id)
             return len(updated)
 
     def list(self) -> list[dict]:
@@ -287,7 +312,6 @@ class ReferenceLibrary:
         warnings = []
         searched_models = []
         report = None
-        index_ready = False
         with tempfile.TemporaryDirectory(prefix="video-panels-") as scratch:
             workspace = Path(scratch)
             clips = ffmpeg.crop_panels(video_path, workspace, panels.regions)
@@ -299,19 +323,18 @@ class ReferenceLibrary:
                     if not frames:
                         raise VideoDataError("子画面未抽到视频帧")
                     panel_query = query | {"frames": frames, "text": [], "sha256": ""}
-                    report = self._compare_query(panel_query, job_id, filename, video_path=clip, index_ready=index_ready)
+                    report = self._compare_query(panel_query, job_id, filename, video_path=clip)
                 except (OSError, VideoDataError):
                     logger.warning("子画面 %s 检索失败 job=%s", region["id"], job_id, exc_info=True)
                     warnings.append(f"子画面 {region['id']} 检索失败。")
                     continue
-                index_ready |= report["visual_backend"] == "milvus"
                 panel_hits = _panel_hits(report["hits"])
                 regions[region["id"] - 1] = region | {"hit_count": len(panel_hits)}
                 warnings.extend(report["warnings"])
                 searched_models.extend(report.get("visual_models", []))
                 hits.extend(hit | {"query_region": region} for hit in panel_hits)
         if not hits or query["text"]:
-            full = self._compare_query(query, job_id, filename, index_ready=index_ready)
+            full = self._compare_query(query, job_id, filename)
             if not hits:
                 hits = full["hits"]
             else:
@@ -326,7 +349,7 @@ class ReferenceLibrary:
         report["warnings"] = list(dict.fromkeys(warnings + report["warnings"]))
         report["visual_models"] = list(dict.fromkeys(searched_models + report.get("visual_models", [])))
         report["hit_count"] = len(hits)
-        report["hits"] = hits[:100]
+        report["hits"] = _rank_visual_hits(hits)[:100]
         return report
 
     def _visual_reference_rows(self, db, columns, job_id, source_hash, candidates):
@@ -345,7 +368,7 @@ class ReferenceLibrary:
         return [rows[episode] for episode in sorted(rows)]
 
     def _compare_query(self, query: dict, job_id: str, filename: str, *, audit_lexical: bool = False,
-                       video_path: Path | None = None, index_ready: bool = False) -> dict:
+                       video_path: Path | None = None) -> dict:
         candidates = None
         query_embeddings = [] if (
             video_path is None and self.local_alignment_mode != "off"
@@ -359,8 +382,7 @@ class ReferenceLibrary:
             raise ValueError("对比字面检索需要配置 SQLite FTS5 与 MySQL ngram")
         if self.vector_index is not None and query["frames"]:
             try:
-                if not index_ready:
-                    self.sync_index(include_embeddings=False)
+                self.prepare_binary_index()
                 alignment = {"query_embeddings": query_embeddings} if query_embeddings is not None else {}
                 candidates = self.vector_index.find(
                     job_id, filename, query, warnings=warnings, searched_models=searched_models, **alignment, **media,
@@ -508,7 +530,7 @@ class ReferenceLibrary:
             "status": "completed" if total else "empty_library",
             "scope": {"episodes": total, "visual": visual, "text": text},
             "hit_count": len(hits),
-            "hits": hits[:100],
+            "hits": _rank_visual_hits(hits)[:100],
             "visual_backend": "milvus" if candidates is not None else "sqlite",
             "visual_models": searched_models,
             "text_backend": text_backend,
@@ -698,6 +720,7 @@ class ReferenceLibrary:
                 if matches:
                     match = matches[0]
                     match["score"] = _score_short_match(match["score"], match["anchor_count"])
+                    match["route_scores"] = {kind: match["score"]}
                     hits.append(match)
                     covered.append(match["query"])
         return hits
@@ -976,6 +999,42 @@ def _overlap(a: dict, b: dict, *, minimum: float = .3) -> bool:
     )
 
 
+RRF_WEIGHTS = {"sscd": 1.0, "isc21": 1.0, "dhash": 0.5}
+
+
+def _route_scores(hit):
+    if "route_scores" in hit:
+        return hit["route_scores"]
+    scores = {}
+    for kind in hit.get("kinds", ()):
+        route = "dhash" if kind in {"visual", "mirror"} else kind
+        if route in RRF_WEIGHTS:
+            scores[route] = hit["score"]
+    return scores
+
+
+def _merge_route_scores(existing, hit):
+    scores = _route_scores(existing).copy()
+    for route, score in _route_scores(hit).items():
+        scores[route] = max(score, scores.get(route, score))
+    existing["route_scores"] = scores
+
+
+def _rank_visual_hits(hits):
+    ranked = [hit | {"route_scores": _route_scores(hit), "rrf_score": 0.0} for hit in hits]
+    for route, weight in RRF_WEIGHTS.items():
+        candidates = [hit for hit in ranked if route in hit["route_scores"]]
+        candidates.sort(key=lambda hit: -hit["route_scores"][route])
+        previous = None
+        for position, hit in enumerate(candidates, 1):
+            score = hit["route_scores"][route]
+            if score != previous:
+                rank = position
+                previous = score
+            hit["rrf_score"] += weight / (60 + rank)
+    return sorted(ranked, key=lambda hit: ("identical" not in hit.get("kinds", ()), -hit["rrf_score"]))
+
+
 def _deduplicate_comparison_hits(hits: list[dict]) -> list[dict]:
     def hit_order(hit):
         return -hit["score"], -hit["preview"]["duration_s"], hit["reference_video"]["id"]
@@ -987,6 +1046,7 @@ def _deduplicate_comparison_hits(hits: list[dict]) -> list[dict]:
         # Independent verification passes can return a tighter window inside the same match.
         existing = next((other for other in by_reference[ref] if _overlap(hit, other, minimum=.8)), None)
         if existing is not None:
+            _merge_route_scores(existing, hit)
             existing_kinds = existing.get("kinds", [])
             hit_kinds = hit.get("kinds", [])
             if {"sscd", "isc21"} <= (set(existing_kinds) | set(hit_kinds)):
@@ -1061,6 +1121,7 @@ def compare_reference(
     for hit in sorted(matches, key=lambda item: -item["score"]):
         existing = next((item for item in unique if _overlap(item, hit)), None)
         if existing is not None:
+            _merge_route_scores(existing, hit)
             if {"sscd", "isc21"} & set(existing["kinds"]) and {"sscd", "isc21"} & set(hit["kinds"]):
                 existing["kinds"] = list(dict.fromkeys(existing["kinds"] + hit["kinds"]))
             if hit["pairs"] and not existing["pairs"]:

@@ -95,19 +95,26 @@ class CropVerifier:
 
     def verify(self, reference, chain: list[dict], rate: float, *, query_duration: float, step: float) -> list[dict]:
         offset = median(point["reference_s"] - point["query_s"] * rate for point in chain)
-        ref_features = {}
         start = max(0, floor(chain[0]["query_s"] / step) - 2)
         end = min(ceil(query_duration / step), floor(chain[-1]["query_s"] / step) + 3)
         stride = max(1, ceil((end - start) / 12))
-        accepted = []
+        probes = []
         for slot in range(start, end, stride):
             # Compare within one sampling interval around the coarse temporal alignment.
             query_s = min(query_duration - .05, slot * step + .25)
-            query_features = self._features(self.query, query_s, self.query_features)
             predicted = query_s * rate + offset
-            options = (predicted + shift * step for shift in (0, -.25, .25, -.5, .5))
+            options = tuple(predicted + shift * step for shift in (0, -.25, .25, -.5, .5))
+            probes.append((slot, query_s, options))
+        query_frames = _FeatureWindow(self, self.query, self.query_features)
+        reference_frames = _FeatureWindow(self, reference, {})
+        # Long queries can have sparse probes. Skip the gaps instead of decoding them.
+        query_frames.prepare((query_s for _, query_s, _ in probes), max_gap_s=1.)
+        reference_frames.prepare((t for _, _, options in probes for t in options), max_gap_s=1.)
+        accepted = []
+        for slot, query_s, options in probes:
+            query_features = query_frames.at(query_s)
             count, reference_s = max(
-                ((self._inliers(query_features, self._features(reference, t, ref_features)), t) for t in options if t >= 0),
+                ((self._inliers(query_features, reference_frames.at(t)), t) for t in options if t >= 0),
                 key=lambda match: match[0], default=(0, 0.),
             )
             if count:
@@ -208,7 +215,7 @@ class _FeatureWindow:
         milliseconds = seconds * 1000
         return floor(milliseconds / 1000 * self.fps + .5)
 
-    def prepare(self, timestamps):
+    def prepare(self, timestamps, *, max_gap_s: float | None = None):
         self.images.clear()
         fps = self.fps
         if not isfinite(fps) or fps <= 0:
@@ -221,12 +228,25 @@ class _FeatureWindow:
                     requested.setdefault(frame, seconds)
         if not requested:
             return
+        if max_gap_s is None:
+            self._decode(requested, min(requested), max(requested))
+            return
+        frames = sorted(requested)
+        start = previous = frames[0]
+        for frame in frames[1:]:
+            if frame - previous > max_gap_s * fps:
+                self._decode(requested, start, previous)
+                start = frame
+            previous = frame
+        self._decode(requested, start, previous)
+
+    def _decode(self, requested, start: int, end: int):
+        fps = self.fps
         cv = self.cv
         capture = self.capture
-        start = min(requested)
         if not capture.set(cv.CAP_PROP_POS_MSEC, requested[start] * 1000):
             return
-        for frame in range(start, max(requested) + 1):
+        for frame in range(start, end + 1):
             if not capture.grab():
                 break
             if frame not in requested:

@@ -47,7 +47,7 @@ def test_panels_keep_simultaneous_hits_from_the_same_reference(tmp_path):
 
     assert report["hit_count"] == 2
     assert [row["query_region"]["id"] for row in report["hits"]] == [1, 2]
-    assert [call.kwargs["index_ready"] for call in run.call_args_list] == [False, True, True]
+    assert [call.kwargs.get("video_path") for call in run.call_args_list] == [*clips, None]
 
 
 def test_panel_filter_preserves_other_times_and_confirmed_overlapping_matches():

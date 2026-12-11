@@ -7,6 +7,7 @@ import math
 import os
 import re
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
 
@@ -232,42 +233,60 @@ class MilvusFrameIndex:
     def find(self, job_id: str, filename: str, payload: dict, *, warnings: list[str] | None = None,
              query_embeddings: list | None = None, video_path: Path | None = None,
              searched_models: list[str] | None = None):
-        anchors = defaultdict(lambda: defaultdict(list))
         frames = payload["frames"]
-        for field, kind in [("dhash64", "visual"), ("mirror_dhash64", "mirror")]:
-            vectors = ((frame["timestamp_s"], value) for frame, value in fingerprint_values(frames, field))
-            self._search(self.binary_name, kind, "HAMMING", vectors, job_id, anchors)
-        for kind, name, encoder in (
+        models = [(kind, name, encoder) for kind, name, encoder in (
             ("sscd", self.sscd_name, self.encoder),
             ("isc21", self.isc21_name, self.isc21_encoder),
-        ):
-            if encoder is None:
-                continue
-            try:
-                media = {"resolve_source": self.resolve_source} if self.resolve_source else {}
-                if video_path is not None:
-                    media["video_path"] = video_path
-                vectors = encoder.encode(self.jobs_dir / job_id, filename, frames, payload["fps"], query=True, **media)
-                embeddings = defaultdict(lambda: defaultdict(list))
-                retain = kind == "sscd" and query_embeddings is not None
-                with_vectors = list(vectors) if retain else vectors
-                self._search(name, kind, "COSINE", with_vectors, job_id, embeddings,
-                             collect_probes=payload.get("duration_s", float("inf")) <= SSCD_SHORT_QUERY_MAX_SECONDS)
-                if retain:
-                    query_embeddings.extend(with_vectors)
+        ) if encoder is not None]
+        if not models:
+            return self._find_binary(job_id, frames)
+
+        with ThreadPoolExecutor(max_workers=1 + len(models)) as executor:
+            binary = executor.submit(self._find_binary, job_id, frames)
+            descriptors = [(kind, executor.submit(
+                self._find_descriptor, kind, name, encoder, job_id, filename, payload, video_path,
+                retain=kind == "sscd" and query_embeddings is not None,
+            )) for kind, name, encoder in models]
+
+            # Preserve candidate and warning order regardless of when each route finishes.
+            anchors = binary.result()
+            for kind, descriptor in descriptors:
+                try:
+                    embeddings, retained = descriptor.result()
+                except Exception:
+                    logger.exception("%s 检索失败", kind.upper())
+                    if warnings is not None:
+                        if kind == "sscd" and self.isc21_encoder is None:
+                            warnings.append("SSCD 暂不可用，本次画面匹配使用 dHash。")
+                        else:
+                            warnings.append(f"{kind.upper()} 暂不可用，保留其他画面匹配结果。")
+                    continue
+                if retained is not None:
+                    query_embeddings.extend(retained)
                 if searched_models is not None:
                     searched_models.append(kind)
                 for episode, by_kind in embeddings.items():
                     for evidence, points in by_kind.items():
                         anchors[episode][evidence].extend(points)
-            except Exception:
-                logger.exception("%s 检索失败", kind.upper())
-                if warnings is not None:
-                    if kind == "sscd" and self.isc21_encoder is None:
-                        warnings.append("SSCD 暂不可用，本次画面匹配使用 dHash。")
-                    else:
-                        warnings.append(f"{kind.upper()} 暂不可用，保留其他画面匹配结果。")
         return anchors
+
+    def _find_binary(self, job_id, frames):
+        anchors = defaultdict(lambda: defaultdict(list))
+        for field, kind in [("dhash64", "visual"), ("mirror_dhash64", "mirror")]:
+            vectors = ((frame["timestamp_s"], value) for frame, value in fingerprint_values(frames, field))
+            self._search(self.binary_name, kind, "HAMMING", vectors, job_id, anchors)
+        return anchors
+
+    def _find_descriptor(self, kind, name, encoder, job_id, filename, payload, video_path, *, retain):
+        media = {"resolve_source": self.resolve_source} if self.resolve_source else {}
+        if video_path is not None:
+            media["video_path"] = video_path
+        vectors = encoder.encode(self.jobs_dir / job_id, filename, payload["frames"], payload["fps"], query=True, **media)
+        retained = list(vectors) if retain else None
+        embeddings = defaultdict(lambda: defaultdict(list))
+        self._search(name, kind, "COSINE", retained if retained is not None else vectors, job_id, embeddings,
+                     collect_probes=payload.get("duration_s", float("inf")) <= SSCD_SHORT_QUERY_MAX_SECONDS)
+        return embeddings, retained
 
     def embedding_window(self, episode_id: str, start: float, end: float) -> list:
         field = "timestamp_ms" if self.asset_locations else "timestamp_s"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -11,7 +12,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from urllib.parse import quote
 from zipfile import ZIP_STORED, ZipFile
@@ -203,10 +204,22 @@ def create_app():
     index = MilvusFrameIndex.from_env(service.jobs_dir, asset_locations=storage is not None)
     library = ReferenceLibrary(library_path, index, storage=storage, prefer_hls=True)
     series_covers = library_path.parent / "series-covers"
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            if index is not None:
+                indexed = await asyncio.to_thread(library.prepare_binary_index)
+                logging.getLogger("uvicorn.error").info("dHash 索引启动检查完成，补齐 %d 集", indexed)
+        except Exception:
+            logger.warning("服务启动时未完成 dHash 索引检查，查重时将重试", exc_info=True)
+        yield
+
     app = FastAPI(
         title="Video Comparison Data Service",
         version="0.1.0",
         description="Visual fingerprinting and video-to-video comparison.",
+        lifespan=lifespan,
     )
     web_dir = Path(__file__).with_name("web")
     app.mount("/console-assets", StaticFiles(directory=web_dir), name="console-assets")
