@@ -35,5 +35,5 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-video_compare_data = ["vision_ocr.swift", "web/*.html", "web/*.css", "web/*.js", "web/icons/*.svg", "web/icons/LICENSE", "web/vendor/*"]
+video_compare_data = ["vision_ocr.swift", "web/*.html", "web/*.css", "web/*.js", "web/*.xlsx", "web/icons/*.svg", "web/icons/LICENSE", "web/vendor/*"]
 
