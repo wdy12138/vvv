@@ -301,6 +301,21 @@ class FFmpegService:
         )
         return sorted(output_dir.glob(f"{prefix}_*.jpg"))
 
+    def extract_first_frame(self, video_path: Path, output_path: Path) -> None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output_path.parent) as temporary:
+            image = Path(temporary) / output_path.name
+            run_command(
+                [
+                    self.ffmpeg, "-v", "error", "-nostdin", "-i", str(video_path),
+                    "-map", "0:V:0", "-frames:v", "1", "-vf", self._jpeg_filter(),
+                    "-q:v", str(self.config.jpeg_quality), "-update", "1", str(image),
+                ],
+                timeout_s=self.config.command_timeout_s,
+            )
+            if image.is_file():
+                image.replace(output_path)
+
     def _jpeg_filter(self, region: tuple[float, float, float, float] | None = None) -> str:
         scale = f"scale={self.config.image_width}:-2:flags=lanczos"
         if region is None:

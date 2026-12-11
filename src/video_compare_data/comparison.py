@@ -32,7 +32,7 @@ from .video_panels import VideoPanels, detect_video_panels
 logger = logging.getLogger(__name__)
 
 
-def features(manifest: dict) -> dict:
+def features(manifest: dict, text_sources: frozenset[str] | None = None) -> dict:
     return {
         "sha256": manifest["source"]["sha256"],
         "duration_s": manifest["media"]["duration_s"],
@@ -44,17 +44,19 @@ def features(manifest: dict) -> dict:
         "text": [
             {key: item.get(key) for key in ("start_s", "end_s", "text", "source")}
             for item in manifest["text_timeline"]
+            if text_sources is None or item.get("source") in text_sources
         ],
     }
 
 
 class ReferenceLibrary:
     def __init__(self, path: Path, vector_index: MilvusFrameIndex | None = None, *, storage=None, text_index=None,
-                 prefer_hls: bool = False):
+                 prefer_hls: bool = False, text_sources: frozenset[str] | None = None):
         self.path = path
         self.vector_index = vector_index
         self.index_lock = Lock()
         self.text_index = text_index
+        self.text_sources = text_sources
         self.text_lock = Lock()
         self.storage = storage
         self.local_alignment_mode = os.getenv("SSCD_LOCAL_ALIGNMENT", "off")
@@ -107,7 +109,7 @@ class ReferenceLibrary:
         metadata: dict | None = None, cover_path: str | None = None, *,
         series_id: str | None = None, asset_id: int | None = None,
     ) -> None:
-        extracted = features(manifest)
+        extracted = features(manifest, self.text_sources)
         frames = manifest["visual"]["frames"]
         thumbnail = frames[len(frames) // 2].get("path") if frames else None
         with closing(self.connect()) as db, db:
@@ -212,7 +214,7 @@ class ReferenceLibrary:
 
     def compare(self, manifest: dict, job_id: str, *, audit_lexical: bool = False,
                 video_path: Path | None = None, visual_only: bool = False) -> dict:
-        query = features(manifest)
+        query = features(manifest, self.text_sources)
         filename = manifest["source"]["filename"]
         if visual_only:
             query["text"] = []
@@ -365,6 +367,8 @@ class ReferenceLibrary:
                     "fps": row["sampling_fps"],
                     "text": json.loads(row["text_features"] or "[]") if load_text and row["text_count"] else [],
                 }
+                if self.text_sources is not None:
+                    reference["text"] = [cue for cue in reference["text"] if cue.get("source") in self.text_sources]
                 total += 1
                 visual += bool(row["frame_count"])
                 text += bool(row["text_count"])

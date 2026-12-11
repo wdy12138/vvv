@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from math import ceil, floor
+from math import ceil, floor, isfinite
 from pathlib import Path
 from statistics import median
 
 
 SHORT_MATCH_STEP = .25
+SHORT_MATCH_WINDOW_SLOTS = 8
 
 
 @contextmanager
@@ -31,6 +32,20 @@ class CropVerifier:
         self.detector = cv2.SIFT_create(nfeatures=320)
         self.matcher = cv2.BFMatcher(cv2.NORM_L2)
         self.query_features = {}
+        self.short_query_features = {}
+
+    def _gray_frame(self, image):
+        cv = self.cv
+        height, width = image.shape[:2]
+        factor = min(1.0, 400 / max(height, width))
+        gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
+        if factor < 1:
+            gray = cv.resize(gray, (round(width * factor), round(height * factor)), interpolation=cv.INTER_AREA)
+        return gray
+
+    def _describe(self, gray):
+        points, descriptors = self.detector.detectAndCompute(gray, None)
+        return points, descriptors, gray.shape
 
     def _features(self, capture, seconds: float, cache: dict):
         time_key = round(seconds, 3)
@@ -38,16 +53,7 @@ class CropVerifier:
             cv = self.cv
             capture.set(cv.CAP_PROP_POS_MSEC, seconds * 1000)
             ok, image = capture.read()
-            if not ok:
-                cache[time_key] = None
-            else:
-                height, width = image.shape[:2]
-                factor = min(1.0, 400 / max(height, width))
-                gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
-                if factor < 1:
-                    gray = cv.resize(gray, (round(width * factor), round(height * factor)), interpolation=cv.INTER_AREA)
-                points, descriptors = self.detector.detectAndCompute(gray, None)
-                cache[time_key] = (points, descriptors, gray.shape)
+            cache[time_key] = self._describe(self._gray_frame(image)) if ok else None
         return cache[time_key]
 
     def _inliers(self, query_features, reference_features) -> int:
@@ -109,21 +115,37 @@ class CropVerifier:
         step = SHORT_MATCH_STEP
         seed_slot = floor(probe["query_s"] / step)
         coarse_offset = probe["reference_s"] - probe["query_s"]
+        end_slot = ceil(query_duration / step)
+        query_frames = _FeatureWindow(self, self.query, self.short_query_features)
+        reference_frames = _FeatureWindow(self, reference, reference_features)
+        query_window = None
+
+        def query_time(slot):
+            return min((slot + .5) * step, query_duration - .02)
+
+        def window_slots(slot):
+            start = slot // SHORT_MATCH_WINDOW_SLOTS * SHORT_MATCH_WINDOW_SLOTS
+            return range(start, min(end_slot, start + SHORT_MATCH_WINDOW_SLOTS))
 
         def matching_points(slot, offset):
-            q = min((slot + .5) * step, query_duration - .02)
+            nonlocal query_window
+            q = query_time(slot)
             r = q + offset
             if r < 0:
                 return 0
-            return self._inliers(self._features(self.query, q, self.query_features),
-                                 self._features(reference, r, reference_features))
+            window = window_slots(slot)
+            if window != query_window:
+                query_window = window
+                query_frames.prepare(query_time(index) for index in window)
+            return self._inliers(query_frames.at(q), reference_frames.at(r))
 
-        # The index samples the reference sparsely. Seek around the coarse offset before tracing the clip.
-        for slot in (seed_slot, seed_slot + 1):
-            if slot * step >= query_duration:
-                break
+        # Read the seed's offset candidates together before tracing the clip.
+        seed_slots = range(seed_slot, min(seed_slot + 2, end_slot))
+        deltas = (0, -1, 1, -2, 2, -3, 3, -4, 4)
+        for slot in seed_slots:
+            reference_frames.prepare(query_time(slot) + (coarse_offset + delta * step) for delta in deltas)
             count, offset = 0, coarse_offset
-            for delta in (0, -1, 1, -2, 2, -3, 3, -4, 4):
+            for delta in deltas:
                 candidate = coarse_offset + delta * step
                 support = matching_points(slot, candidate)
                 if support > count:
@@ -133,9 +155,17 @@ class CropVerifier:
             if count < 18:
                 continue
             verified = {slot: count}
+            reference_window = None
             for direction in (-1, 1):
                 missed = 0
-                for adjacent in range(slot + direction, -1 if direction == -1 else ceil(query_duration / step), direction):
+                for adjacent in range(slot + direction, -1 if direction == -1 else end_slot, direction):
+                    window = window_slots(adjacent)
+                    if window != reference_window:
+                        reference_window = window
+                        reference_frames.prepare(
+                            query_time(index) + (offset + delta)
+                            for index in window for delta in (0., -.125, .125)
+                        )
                     count = matching_points(adjacent, offset)
                     if count < 16:
                         count = max(matching_points(adjacent, offset + delta) for delta in (-.125, .125))
@@ -152,3 +182,60 @@ class CropVerifier:
                          "distance": .08 + 2 / count, "mirrored": False}
                         for slot, count in sorted(verified.items())]
         return []
+
+
+class _FeatureWindow:
+    def __init__(self, verifier: CropVerifier, capture, features: dict):
+        self.verifier = verifier
+        self.cv = verifier.cv
+        self.capture = capture
+        self.features = features
+        self.fps = capture.get(self.cv.CAP_PROP_FPS)
+        self.images = {}
+
+    def _frame_number(self, seconds: float) -> int:
+        # Match the FFmpeg capture's rounding for CAP_PROP_POS_MSEC.
+        milliseconds = seconds * 1000
+        return floor(milliseconds / 1000 * self.fps + .5)
+
+    def prepare(self, timestamps):
+        self.images.clear()
+        fps = self.fps
+        if not isfinite(fps) or fps <= 0:
+            return
+        requested = {}
+        for seconds in timestamps:
+            if seconds >= 0:
+                frame = self._frame_number(seconds)
+                if frame not in self.features:
+                    requested.setdefault(frame, seconds)
+        if not requested:
+            return
+        cv = self.cv
+        capture = self.capture
+        start = min(requested)
+        if not capture.set(cv.CAP_PROP_POS_MSEC, requested[start] * 1000):
+            return
+        for frame in range(start, max(requested) + 1):
+            if not capture.grab():
+                break
+            if frame not in requested:
+                continue
+            # Preserve individual seek behavior when the decoder cannot confirm a constant frame grid.
+            position = capture.get(cv.CAP_PROP_POS_FRAMES)
+            timestamp = capture.get(cv.CAP_PROP_POS_MSEC) / 1000
+            if position != frame + 1 or not isfinite(timestamp) or abs(timestamp * fps - frame) > .25:
+                break
+            ok, image = capture.retrieve()
+            if ok:
+                self.images[frame] = self.verifier._gray_frame(image)
+
+    def at(self, seconds: float):
+        if isfinite(self.fps) and self.fps > 0 and seconds >= 0:
+            frame = self._frame_number(seconds)
+            if frame in self.images:
+                self.features[frame] = self.verifier._describe(self.images.pop(frame))
+            if frame in self.features:
+                return self.features[frame]
+        fallback = self.features.setdefault("time", {})
+        return self.verifier._features(self.capture, seconds, fallback)

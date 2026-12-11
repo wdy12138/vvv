@@ -8,6 +8,7 @@ import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
@@ -28,6 +29,7 @@ from .utils import (
     tool_version,
     unique_preserving_order,
 )
+from .vision_ocr import vision_ocr_available
 
 
 def _coverage(segments: list[dict], duration_s: float) -> dict:
@@ -155,7 +157,11 @@ class VideoAnalysisPipeline:
             raise ValueError("input file has no video stream")
         duration_s = float(media.get("duration_s") or 0.0)
 
-        ocr_interval = self.config.ocr_scan_interval_s if self.config.ocr_region else self.config.ocr_interval_s
+        ocr_interval = (
+            self.config.ocr_scan_interval_s
+            if self.config.ocr_region and self.config.ocr_region != "auto"
+            else self.config.ocr_interval_s
+        )
         sample_rate = media["audio_streams"][0]["sample_rate"] if media["audio_streams"] else None
         audio_discontinuity = None
         audio_timing_warning = None
@@ -228,15 +234,14 @@ class VideoAnalysisPipeline:
             "tools": {
                 "ffmpeg": tool_version(self.config.ffmpeg_command),
                 "ffprobe": tool_version(self.config.ffprobe_command),
-                "whisper_command": shutil.which(self.config.asr_command),
-                "tesseract": tool_version(self.config.tesseract_command) if self.config.ocr_backend == "tesseract" else None,
+                "whisper_command": shutil.which(self.config.asr_command) if self.config.asr_backend != "none" else None,
+                "vision_ocr": self.config.ocr_backend == "vision" and vision_ocr_available(),
             },
             "artifacts": {
                 "audio_wav": audio_path,
                 "embedded_subtitles": subtitle_artifacts,
                 "visual_frames_dir": output_dir / "frames" / "visual" if self.config.keep_frames else None,
-                "ocr_frames_dir": output_dir / "frames" / "ocr"
-                if self.config.keep_frames and self.config.ocr_backend != "none" else None,
+                "ocr_frames_dir": output_dir / "frames" / "ocr" if self.config.keep_frames and ocr_frames else None,
             },
             "visual": {
                 "sampling_fps": self.config.visual_fps,
@@ -327,13 +332,17 @@ class VideoAnalysisPipeline:
                 warnings.append("audio stream was reported but could not be extracted")
         timings["audio_extract_s"] = round(time.perf_counter() - stage, 3)
 
+        if self.config.asr_backend == "none" or self.config.asr_policy == "never":
+            metadata = {"backend": self.config.asr_backend, "status": "disabled", "segment_count": 0}
+            return audio_path, subtitle_artifacts, subtitle_segments, [], metadata, warnings
+
         run_asr = self.config.asr_policy == "always" or (
             self.config.asr_policy == "if_no_subtitle" and not subtitle_segments
         )
         separation = None
         detection = None
         asr_audio = audio_path
-        can_transcribe = run_asr and self.config.asr_backend != "none" and audio_path is not None
+        can_transcribe = run_asr and audio_path is not None
         separate_bgm = self.config.asr_separate_bgm
         if can_transcribe and self.config.asr_auto_bgm and not separate_bgm:
             stage = time.perf_counter()
@@ -382,18 +391,66 @@ class VideoAnalysisPipeline:
         self, ffmpeg: FFmpegService, video_path: Path, frames_dir: Path, ocr_interval: float, timings: dict[str, float],
     ) -> tuple[list[dict], list[dict], list[dict], dict, list[str]]:
         ocr_enabled = self.config.ocr_backend != "none"
-        region = parse_ocr_region(self.config.ocr_region) if ocr_enabled and self.config.ocr_region else None
+        auto_region = ocr_enabled and self.config.ocr_region == "auto"
+        region = (
+            parse_ocr_region(self.config.ocr_region)
+            if ocr_enabled and self.config.ocr_region and not auto_region
+            else None
+        )
         stage = time.perf_counter()
         visual_frames, ocr_paths = ffmpeg.extract_analysis_frames(
             video_path, frames_dir, visual_fps=self.config.visual_fps,
-            ocr_fps=1.0 / ocr_interval if ocr_enabled else None, ocr_region=region,
+            ocr_fps=1.0 / ocr_interval if ocr_enabled and not auto_region else None, ocr_region=region,
         )
         timings["visual_extract_s"] = round(time.perf_counter() - stage, 3)
 
+        if not ocr_enabled:
+            return visual_frames, [], [], {"backend": "none", "status": "disabled"}, []
+
         stage = time.perf_counter()
-        if ocr_enabled:
-            ocr_frames, ocr_segments, ocr_metadata, warnings = OCRService(self.config).recognize(ocr_paths, ocr_interval)
-        else:
-            ocr_frames, ocr_segments, ocr_metadata, warnings = [], [], {"backend": "none", "status": "disabled"}, []
+        warnings = []
+        ocr_config = self.config
+        detection = {}
+        if auto_region:
+            detection_started = time.perf_counter()
+            region, detection = self._detect_ocr_region(ffmpeg, visual_frames)
+            timings["ocr_region_detect_s"] = round(time.perf_counter() - detection_started, 3)
+            if region is None:
+                warnings.append(f"Automatic subtitle crop used full frames: {detection['fallback_reason']}")
+            resolved = ",".join(f"{value:.6f}" for value in region) if region else None
+            ocr_config = replace(self.config, ocr_region=resolved)
+            ocr_paths = ffmpeg.extract_frames(
+                video_path, frames_dir / "ocr", fps=1.0 / ocr_interval, prefix="ocr", region=region,
+            )
+        recognition_started = time.perf_counter()
+        ocr_frames, ocr_segments, ocr_metadata, recognition_warnings = OCRService(ocr_config).recognize(
+            ocr_paths, ocr_interval,
+        )
+        timings["ocr_recognize_s"] = round(time.perf_counter() - recognition_started, 3)
+        ocr_metadata.update(detection)
+        warnings.extend(recognition_warnings)
         timings["ocr_s"] = round(time.perf_counter() - stage, 3)
         return visual_frames, ocr_frames, ocr_segments, ocr_metadata, warnings
+
+    def _detect_ocr_region(
+        self, ffmpeg: FFmpegService, visual_frames: list[dict],
+    ) -> tuple[tuple[float, float, float, float] | None, dict]:
+        sample_count = min(12, len(visual_frames))
+        region = None
+        reason = "not enough sample frames"
+        if sample_count >= 3:
+            last = len(visual_frames) - 1
+            samples = [visual_frames[round(i * last / (sample_count - 1))]["path"] for i in range(sample_count)]
+            reason = "sample frame dimensions unavailable"
+            try:
+                streams = ffmpeg.probe(samples[0])["video_streams"]
+                if streams and streams[0]["width"] and streams[0]["height"]:
+                    region, reason = OCRService(self.config).locate_subtitles(
+                        samples, streams[0]["width"], streams[0]["height"],
+                    )
+            except VideoDataError:
+                pass
+        detection = {"region_mode": "auto", "detection_sample_count": sample_count}
+        if region is None:
+            detection["fallback_reason"] = reason
+        return region, detection

@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>视频查重工作台</title>
   <link rel="stylesheet" href="/console-assets/shell.css?v=6">
-  <link rel="stylesheet" href="/console-assets/workbench.css?v=6">
+  <link rel="stylesheet" href="/console-assets/workbench.css?v=8">
   <link rel="stylesheet" href="/console-assets/library.css?v=7">
   <script src="/console-assets/vendor/hls.light-1.7.3.min.js" defer></script>
-  <script src="/console-assets/workbench.js?v=20" defer></script>
+  <script src="/console-assets/workbench.js?v=21" defer></script>
   <script src="/console-assets/library.js?v=6" defer></script>
 </head>
 <body class="studio">
@@ -31,7 +31,10 @@
         <header class="panel-head"><h2 id="upload-title">上传待检视频</h2></header>
         <form id="query-form">
           <div id="drop-zone" class="drop">
-            <div><span class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span><strong id="file-name">拖放待检视频</strong><p id="file-size">支持 MP4、MOV、MKV 等常见格式</p></div>
+            <span id="upload-mark" class="drop-mark"><span class="studio-icon icon-upload" aria-hidden="true"></span></span>
+            <video id="local-cover" class="drop-cover" preload="auto" muted playsinline aria-label="待检视频首帧" hidden></video>
+            <img id="job-cover" class="drop-cover" alt="待检视频首帧" hidden>
+            <div class="drop-file"><strong id="file-name">拖放待检视频</strong><p id="file-size">支持 MP4、MOV、MKV 等常见格式</p></div>
             <button class="button" type="button" id="pick">选择视频</button>
             <input id="query-file" type="file" accept="video/*,.mkv,.avi,.ts,.wmv,.mxf" hidden>
           </div>
@@ -65,6 +68,10 @@
           <a class="button" id="export" download hidden>导出证据</a>
         </div>
       </header>
+      <section class="panel result-timings" id="result-timings" aria-labelledby="timings-title" hidden>
+        <h3 id="timings-title">处理耗时</h3>
+        <dl id="timing-values"></dl>
+      </section>
       <div class="panel empty" id="result-empty">等待视频查重</div>
       <div id="hits" class="hits"></div>
     </section>

@@ -4,14 +4,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     JOBS_DIR=/data/jobs \
     ASR_BACKEND=none \
-    OCR_LANGUAGES=chi_sim+eng
+    OCR_BACKEND=none
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
-        tesseract-ocr \
-        tesseract-ocr-chi-sim \
-        tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

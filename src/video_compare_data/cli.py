@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 
+from . import config as release_config
 from .comparison import ReferenceLibrary
 from .config import AnalysisConfig, ServiceConfig, load_config
 from .hls import read_episode_streams
@@ -33,9 +34,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     analyze.add_argument("--asr-model", default=None)
     analyze.add_argument("--asr-language", default=None)
-    analyze.add_argument("--ocr-backend", choices=["tesseract", "bailian", "none"], default=None)
+    analyze.add_argument("--ocr-backend", choices=["vision", "bailian", "none"], default=None)
     analyze.add_argument("--ocr-languages", default=None)
-    analyze.add_argument("--ocr-region", help="subtitle crop x,y,width,height in fractions of the image")
+    analyze.add_argument("--ocr-region", help="auto, or a subtitle crop as x,y,width,height fractions")
     analyze.add_argument("--ocr-light-text", action=argparse.BooleanOptionalAction, default=None)
     analyze.add_argument("--separate-bgm", action=argparse.BooleanOptionalAction, default=None)
     analyze.add_argument("--discard-frames", action="store_true")
@@ -87,7 +88,8 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("对比字面检索需要配置 MySQL")
                 index.configure_mysql(storage, mode)
                 frames = MilvusFrameIndex.from_env(jobs, asset_locations=storage is not None) if args.command == "compare-text" else None
-                library = ReferenceLibrary(path, frames, storage=storage, text_index=index, prefer_hls=True)
+                library = ReferenceLibrary(path, frames, storage=storage, text_index=index, prefer_hls=True,
+                                           text_sources=release_config.runtime_text_sources())
                 count, ready = library.sync_text_index()
                 if not ready:
                     raise ValueError("FTS5 已写入，部分 BGE 索引等待重试")
@@ -121,23 +123,32 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "analyze":
         config = AnalysisConfig.from_env()
-        for field, value in {
-            "visual_fps": args.visual_fps,
-            "ocr_interval_s": args.ocr_interval,
+        if args.visual_fps is not None:
+            config.visual_fps = args.visual_fps
+        asr_options = {
             "asr_backend": args.asr_backend,
             "asr_policy": args.asr_policy,
             "asr_model": args.asr_model,
             "asr_language": args.asr_language,
+            "asr_separate_bgm": args.separate_bgm,
+        }
+        ocr_options = {
             "ocr_backend": args.ocr_backend,
+            "ocr_interval_s": args.ocr_interval,
             "ocr_languages": args.ocr_languages,
             "ocr_region": args.ocr_region,
             "ocr_light_text": args.ocr_light_text,
-            "asr_separate_bgm": args.separate_bgm,
-        }.items():
-            if value is not None:
-                setattr(config, field, value)
-        if args.separate_bgm is not None:
-            config.asr_auto_bgm = False
+        }
+        if release_config.ASR_RELEASED:
+            for field, value in asr_options.items():
+                if value is not None:
+                    setattr(config, field, value)
+            if args.separate_bgm is not None:
+                config.asr_auto_bgm = False
+        if release_config.OCR_RELEASED:
+            for field, value in ocr_options.items():
+                if value is not None:
+                    setattr(config, field, value)
         if args.discard_frames:
             config.keep_frames = False
         try:

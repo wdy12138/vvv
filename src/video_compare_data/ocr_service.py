@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
 import re
-import shutil
 import tempfile
-from collections import defaultdict
 from base64 import b64encode
 from difflib import SequenceMatcher
 from http.client import HTTPException, HTTPSConnection
@@ -15,7 +11,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .config import AnalysisConfig
-from .utils import normalize_text, run_command
+from .errors import VideoDataError
+from .utils import normalize_text
+from .vision_ocr import recognize_with_vision
 
 
 _BAILIAN_OCR_PROMPT = (
@@ -32,124 +30,79 @@ class OCRService:
     def __init__(self, config: AnalysisConfig):
         self.config = config
 
-    def _available_languages(self, command: str) -> set[str]:
-        completed = run_command(
-            [command, "--list-langs"],
-            timeout_s=30,
-            check=False,
+    def _recognize_vision(
+        self, paths: list[Path], *, cropped: bool = False, timeout_s: int | None = None,
+    ) -> tuple[list[dict | None], dict, list[str]]:
+        frames, metadata, warnings = recognize_with_vision(
+            paths, self.config.ocr_languages, self.config.ocr_vision_workers,
+            self.config.command_timeout_s if timeout_s is None else timeout_s,
         )
-        return {
-            line.strip()
-            for line in completed.stdout.splitlines()
-            if line.strip() and not line.lower().startswith("list of available")
-        }
-
-    def _resolve_languages(self, command: str, warnings: list[str]) -> str | None:
-        available = self._available_languages(command)
-        requested = [item for item in self.config.ocr_languages.split("+") if item]
-        usable = [item for item in requested if item in available]
-        missing = [item for item in requested if item not in available]
-        if missing:
-            warnings.append(
-                "Tesseract language packs unavailable: " + ", ".join(missing)
-            )
-        if usable:
-            return "+".join(usable)
-        if "eng" in available:
-            warnings.append("OCR fell back to the installed English language pack")
-            return "eng"
-        return next(iter(sorted(available)), None)
-
-    def _recognize_frame(self, command: str, image_path: Path, languages: str) -> dict:
-        completed = run_command(
-            [
-                command,
-                str(image_path),
-                "stdout",
-                "-l",
-                languages,
-                "--psm",
-                "6",
-                "-c",
-                "tessedit_create_tsv=1",
-            ],
-            timeout_s=self.config.command_timeout_s,
-            check=False,
-        )
-        if completed.returncode != 0:
-            return {"text": "", "confidence": None, "lines": [], "error": completed.stderr.strip()[-500:]}
-
-        reader = csv.DictReader(io.StringIO(completed.stdout), delimiter="\t", quoting=csv.QUOTE_NONE)
-        if not reader.fieldnames or not {"page_num", "text", "conf"}.issubset(reader.fieldnames):
-            return {"text": "", "confidence": None, "lines": [], "error": "Tesseract 未返回 TSV"}
-        return self._parse_tesseract_rows(reader)
-
-    def _parse_tesseract_rows(self, reader) -> dict:
-        groups: dict[tuple[str, str, str], list[dict]] = {}
-        for row in reader:
-            text = (row.get("text") or "").strip()
-            try:
-                confidence = float(row.get("conf") or -1)
-            except ValueError:
-                confidence = -1
-            if not text or confidence < self.config.ocr_min_confidence:
+        threshold = self.config.ocr_crop_min_confidence if cropped else self.config.ocr_min_confidence
+        metadata["min_confidence"] = threshold
+        for frame in frames:
+            if frame is None:
                 continue
-            key = (row.get("block_num", "0"), row.get("par_num", "0"), row.get("line_num", "0"))
-            try:
-                token = {
-                    "text": text,
-                    "confidence": confidence,
-                    "left": int(row.get("left") or 0),
-                    "top": int(row.get("top") or 0),
-                    "width": int(row.get("width") or 0),
-                    "height": int(row.get("height") or 0),
-                }
-            except ValueError:
+            lines = [
+                line | {"text": line["text"].strip(), "confidence": round(line["confidence"], 2)}
+                for line in frame["lines"] if line["text"].strip() and line["confidence"] >= threshold
+            ]
+            lines.sort(key=lambda line: (line["bbox"][1], line["bbox"][0]))
+            frame.update(
+                lines=lines,
+                text="\n".join(line["text"] for line in lines),
+                confidence=round(sum(line["confidence"] for line in lines) / len(lines), 2) if lines else None,
+            )
+        return frames, metadata, warnings
+
+    def locate_subtitles(
+        self, paths: list[Path], width: int, height: int,
+    ) -> tuple[tuple[float, float, float, float] | None, str | None]:
+        try:
+            results, _, warnings = self._recognize_vision(paths, timeout_s=30)
+        except (OSError, VideoDataError):
+            results, warnings = [], []
+        if not any(result is not None for result in results):
+            return None, warnings[0] if warnings else "automatic subtitle detection could not read sample frames"
+
+        rows = []
+        for index, result in enumerate(results):
+            if result is None:
                 continue
-            groups.setdefault(key, []).append(token)
+            for line in result["lines"]:
+                left, top, right, bottom = line["bbox"]
+                normalized = normalize_text(line["text"])
+                if (len(normalized) >= 3 and right - left >= 0.09 * width
+                        and 0 <= top < bottom <= height and bottom - top <= 0.12 * height):
+                    rows.append((index, normalized, top / height, bottom / height))
+        if not rows:
+            return None, "no stable subtitle position found"
 
-        lines: list[dict] = []
-        for tokens in groups.values():
-            left = min(token["left"] for token in tokens)
-            top = min(token["top"] for token in tokens)
-            right = max(token["left"] + token["width"] for token in tokens)
-            bottom = max(token["top"] + token["height"] for token in tokens)
-            text = " ".join(token["text"] for token in tokens)
-            lines.append(
-                {
-                    "text": text,
-                    "confidence": round(sum(token["confidence"] for token in tokens) / len(tokens), 2),
-                    "bbox": [left, top, right, bottom],
-                }
-            )
-        lines.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
-        full_text = "\n".join(item["text"] for item in lines)
-        confidence = (
-            round(sum(item["confidence"] for item in lines) / len(lines), 2) if lines else None
-        )
-        return {"text": full_text, "confidence": confidence, "lines": lines}
+        # Count frames rather than lines so one multi-line overlay cannot dominate the vote.
+        bands = [
+            [row for row in rows if abs((row[2] + row[3]) / 2 - (top + bottom) / 2) <= 0.045]
+            for _, _, top, bottom in rows
+        ]
+        bands = [band for band in bands if len({text for _, text, _, _ in band}) >= 2]
+        if not bands:
+            return None, "no stable subtitle position found"
+        band = max(bands, key=lambda group: len({index for index, *_ in group}))
+        if len({index for index, *_ in band}) < max(3, (len(paths) + 3) // 4):
+            return None, "no stable subtitle position found"
 
-    def _recognize_tesseract_batch(self, command: str, paths: list[Path], languages: str) -> list[dict]:
-        if not paths:
-            return []
-        with tempfile.TemporaryDirectory(prefix="video-ocr-") as directory:
-            manifest = Path(directory) / "frames.txt"
-            manifest.write_text("".join(f"{path.resolve()}\n" for path in paths), encoding="utf-8")
-            completed = run_command(
-                [command, str(manifest), "stdout", "-l", languages, "--psm", "6", "-c", "tessedit_create_tsv=1"],
-                timeout_s=self.config.command_timeout_s, check=False,
-            )
-        if completed.returncode:
-            return [self._recognize_frame(command, path, languages) for path in paths]
-        reader = csv.DictReader(io.StringIO(completed.stdout), delimiter="\t", quoting=csv.QUOTE_NONE)
-        if not reader.fieldnames or not {"page_num", "text", "conf"}.issubset(reader.fieldnames):
-            return [self._recognize_frame(command, path, languages) for path in paths]
-        pages = defaultdict(list)
-        for row in reader:
-            pages[row["page_num"]].append(row)
-        if len(pages) != len(paths) or any(str(i) not in pages for i in range(1, len(paths) + 1)):
-            return [self._recognize_frame(command, path, languages) for path in paths]
-        return [self._parse_tesseract_rows(pages[str(i)]) for i in range(1, len(paths) + 1)]
+        top = min(row[2] for row in band)
+        bottom = max(row[3] for row in band)
+        nearby = []
+        for other in bands:
+            if len({index for index, *_ in other}) < 2:
+                continue
+            other_top = min(row[2] for row in other)
+            other_bottom = max(row[3] for row in other)
+            if other_top > bottom + 0.05 or other_bottom < top - 0.05:
+                return None, "text appears in multiple subtitle positions"
+            nearby.extend(other)
+        top = max(0.0, min(row[2] for row in nearby) - 0.05)
+        bottom = min(1.0, max(row[3] for row in nearby) + 0.05)
+        return (0.0, top, 1.0, bottom - top), None
 
     def _subtitle_frames(self, frame_paths: list[Path], interval_s: float) -> tuple[list[int], list[str]]:
         try:
@@ -301,28 +254,20 @@ class OCRService:
             recognized, metadata, provider_warnings = self._recognize_bailian(paths)
             warnings.extend(provider_warnings)
         else:
-            command = shutil.which(self.config.tesseract_command)
-            if not command:
-                warnings.append(
-                    f"OCR skipped because command '{self.config.tesseract_command}' is not installed"
-                )
-                return [], [], {"backend": "tesseract", "status": "tool_missing"}, warnings
-            languages = self._resolve_languages(command, warnings)
-            if not languages:
-                warnings.append("OCR skipped because Tesseract has no installed language data")
-                return [], [], {"backend": "tesseract", "status": "language_data_missing"}, warnings
-            recognized = self._recognize_tesseract_batch(command, paths, languages)
-            metadata = {"backend": "tesseract", "status": "completed", "languages": languages, "output_format": "tsv"}
+            recognized, metadata, provider_warnings = self._recognize_vision(
+                paths, cropped=bool(self.config.ocr_region),
+            )
+            warnings.extend(provider_warnings)
 
-        by_frame = dict(zip(selected, recognized))
+        by_frame = {index: result for index, result in zip(selected, recognized) if result is not None}
         frame_results = [
             by_frame[representative] | {"frame_index": index, "timestamp_s": round(index * interval_s, 3),
                                        "path": frame_paths[index]}
             for index, representative in enumerate(representatives) if representative in by_frame
         ]
+        metadata.update(sampled_frame_count=len(frame_paths), recognition_frame_count=len(by_frame))
         if self.config.ocr_region:
-            metadata.update(region=self.config.ocr_region, sampled_frame_count=len(frame_paths),
-                            recognition_frame_count=len(recognized))
+            metadata["region"] = self.config.ocr_region
 
         segments: list[dict] = []
         for frame in frame_results:

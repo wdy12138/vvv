@@ -5,8 +5,7 @@ services:
       - "8000:8000"
     environment:
       ASR_BACKEND: "none"
-      OCR_BACKEND: "tesseract"
-      OCR_LANGUAGES: "chi_sim+eng"
+      OCR_BACKEND: "none"
     volumes:
       - ./data:/data
       - ./config.yaml:/app/config.yaml:ro

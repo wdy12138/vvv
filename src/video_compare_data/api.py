@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -25,6 +26,7 @@ from .pipeline import VideoAnalysisPipeline
 from .storage import RemoteStorage, StorageConflict
 from .utils import atomic_write_json, ensure_tool, now_iso, run_command
 from .vector_search import MilvusFrameIndex
+from .vision_ocr import vision_ocr_available
 
 
 logger = logging.getLogger(__name__)
@@ -51,6 +53,7 @@ def _run_job(
     library: ReferenceLibrary, reference: tuple[str | None, str, dict, str | None, str | None] | None,
     *, upload_workspace: tempfile.TemporaryDirectory | None = None,
 ) -> None:
+    started = time.perf_counter()
     metadata = {"job_id": job_id, "filename": video_path.name, "kind": "reference" if reference else "query"}
     storage = library.storage
 
@@ -82,9 +85,10 @@ def _run_job(
                 logger.exception("分集已入库，Milvus 索引等待重试")
                 warnings.append("分集已入库，Milvus 索引等待重试。")
         else:
-            report = library.compare(manifest, job_id, video_path=video_path, visual_only=True)
+            report = _compare_with_timing(library, manifest, job_id, video_path=video_path)
             warnings.extend(report["warnings"])
             _store_comparison(storage, output_dir, job_id, report)
+            metadata["processing_s"] = round(time.perf_counter() - started, 3)
         update({"status": "completed", "manifest": "output/manifest.json",
                 "warning_count": len(manifest.get("warnings", [])) + len(warnings), "warnings": warnings})
         if storage is not None and upload_workspace is None:
@@ -101,6 +105,27 @@ def _run_job(
     finally:
         if upload_workspace is not None:
             upload_workspace.cleanup()
+
+
+def _extraction_timing(manifest: dict) -> dict:
+    return {
+        "extraction": manifest.get("timings", {}),
+        "asr_status": manifest.get("asr", {}).get("status"),
+        "ocr_status": manifest.get("ocr", {}).get("status"),
+    }
+
+
+def _compare_with_timing(
+    library: ReferenceLibrary, manifest: dict, job_id: str, *,
+    video_path: Path | None = None, recheck: bool = False,
+) -> dict:
+    started = time.perf_counter()
+    report = library.compare(manifest, job_id, video_path=video_path, visual_only=True)
+    report["timing"] = _extraction_timing(manifest) | {
+        "comparison_s": round(time.perf_counter() - started, 3),
+        "recheck": recheck,
+    }
+    return report
 
 
 def _store_comparison(storage, output_dir: Path, job_id: str, report: dict):
@@ -202,7 +227,9 @@ def create_app():
             "query_text_defaults": {"ocr": False, "asr": False},
             "reference_text_defaults": {"ocr": False, "asr": False},
             "asr_backend": analysis.asr_backend,
+            "asr_policy": analysis.asr_policy,
             "ocr_backend": analysis.ocr_backend,
+            "ocr_vision_workers": analysis.ocr_vision_workers if analysis.ocr_backend == "vision" else None,
             "ocr_model": analysis.bailian_ocr_model if analysis.ocr_backend == "bailian" else None,
             "keep_frames": analysis.keep_frames,
             "reference_bgm_auto_configured": analysis.asr_auto_bgm,
@@ -218,8 +245,8 @@ def create_app():
             "tools": {
                 "ffmpeg": shutil.which(analysis.ffmpeg_command) is not None,
                 "ffprobe": shutil.which(analysis.ffprobe_command) is not None,
-                "whisper": shutil.which(analysis.asr_command) is not None,
-                "tesseract": shutil.which(analysis.tesseract_command) is not None,
+                "whisper": analysis.asr_backend != "none" and shutil.which(analysis.asr_command) is not None,
+                "vision_ocr": analysis.ocr_backend == "vision" and vision_ocr_available(),
             },
         }
 
@@ -368,6 +395,20 @@ def create_app():
         if not path.is_file():
             raise HTTPException(status_code=404, detail="原视频不可用")
         return path
+
+    @app.get("/v1/jobs/{job_id}/cover")
+    def get_job_cover(job_id: str):
+        root = _job_root(job_id)
+        cover = root / "previews" / "first-frame.jpg"
+        if not cover.is_file():
+            source = _source_video(root)
+            try:
+                FFmpegService(AnalysisConfig.from_env()).extract_first_frame(source, cover)
+            except VideoDataError as exc:
+                raise HTTPException(status_code=422, detail="无法提取视频首帧") from exc
+        if not cover.is_file():
+            raise HTTPException(status_code=422, detail="无法提取视频首帧")
+        return FileResponse(cover, media_type="image/jpeg")
 
     @app.api_route("/v1/media/{job_id}", methods=["GET", "HEAD"])
     def play_media(job_id: str, request: Request):
@@ -613,7 +654,12 @@ def create_app():
 
     @app.get("/v1/jobs/{job_id}/comparison")
     def get_comparison(job_id: str):
-        return _comparison_report(_job_root(job_id))
+        root = _job_root(job_id)
+        report = _comparison_report(root)
+        manifest_path = root / "output" / "manifest.json"
+        if "timing" not in report and manifest_path.is_file():
+            report["timing"] = _extraction_timing(_read_json(manifest_path))
+        return report
 
     @app.post("/v1/jobs/{job_id}/comparison")
     def refresh_comparison(job_id: str):
@@ -626,7 +672,7 @@ def create_app():
                 video_path = _source_video(root, Path(scratch))
             except HTTPException:
                 video_path = None
-            report = library.compare(manifest, job_id, video_path=video_path, visual_only=True)
+            report = _compare_with_timing(library, manifest, job_id, video_path=video_path, recheck=True)
         _store_comparison(storage, root / "output", job_id, report)
         return report
 
