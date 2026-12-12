@@ -2,35 +2,66 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from itertools import groupby
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import BinaryIO
+from typing import Annotated, BinaryIO, Literal
 from zipfile import BadZipFile, ZipFile
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, Response
+from fastapi.routing import APIRoute
 
 from .assessment_excel import build_answer_card
 from .assessment_input import (
-    LEVEL_NAMES, AssessmentInputError, AssessmentSizeError, classify_samples, ignored, parse_level,
-    read_manifest, relative_name, zip_name,
+    LEVEL_NAMES,
+    AssessmentInputError,
+    AssessmentSizeError,
+    classify_samples,
+    ignored,
+    parse_level,
+    read_manifest,
+    relative_name,
+    zip_name,
 )
 from .utils import atomic_write_json, now_iso
-
 
 logger = logging.getLogger(__name__)
 ANSWER_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MANIFEST_NAMES = {"样本清单.json", "manifest.json"}
 MAX_BATCH_BYTES = 50 * 1024**3
 CHUNK_BYTES = 1024**2
+ASSESSMENT_WORKERS = 8
 IMPORT_LEDGER = Path("library-import/original-video-1-5.jsonl")
+LEGACY_METADATA_WARNING = "缺少考核原剧 ID 或原片相对路径"
+
+
+class _AssessmentUploadRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def upload(request: Request):
+            # Each video also contributes a path field. Cache the multipart form
+            # before FastAPI applies its default counts, only on this endpoint.
+            if request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+                await request.form(max_files=math.inf, max_fields=math.inf)
+            return await handler(request)
+
+        return upload
 
 
 def _read_json(path: Path) -> dict:
@@ -71,11 +102,13 @@ def _input_files(files: list[UploadFile], paths: list[str], selected: int | None
         if sum(info.file_size for name, info in members.items() if name.lower().endswith(".mp4")) > MAX_BATCH_BYTES:
             raise AssessmentSizeError("ZIP 内待检视频总量超过 50 GiB")
         entries = list(members.items())
-        open_file = lambda info: archive.open(info)
+        open_file = archive.open
     else:
         if any(name.lower().endswith(".zip") for name, _ in entries):
             raise AssessmentInputError("请单独提交一个 ZIP，或一次选择一组 MP4")
-        open_file = lambda upload: upload.file
+
+        def open_file(upload: UploadFile):
+            return upload.file
 
     videos = {}
     manifest = None
@@ -87,7 +120,7 @@ def _input_files(files: list[UploadFile], paths: list[str], selected: int | None
             if name in videos:
                 raise AssessmentInputError(f"存在重复文件路径 {name}")
             videos[name] = source
-        elif path.name.lower() in MANIFEST_NAMES:
+        elif selected is not None and path.name.lower() in MANIFEST_NAMES:
             if manifest is not None:
                 raise AssessmentInputError("只支持一份样本清单")
             with open_file(source) as stream:
@@ -106,9 +139,10 @@ def _imported_references(path: Path) -> dict:
                 row = json.loads(line)
                 if row.get("state", "completed") != "completed":
                     continue
-                member = relative_name(row.get("relative_path") or row["member"])
+                path_value = row.get("relative_path") or row.get("member")
+                member = relative_name(path_value) if path_value else None
                 title = str(row.get("title", ""))
-                folder = PurePosixPath(member).parent.name
+                folder = PurePosixPath(member).parent.name if member else ""
                 show_id = row.get("source_id") or row.get("show_id") or next(
                     (value for value in (folder, title) if value.isascii() and value.isdecimal()), None,
                 )
@@ -127,10 +161,6 @@ def register_assessment(
     if not default_ledger.is_file():
         default_ledger = Path("data") / IMPORT_LEDGER
     ledger = Path(os.getenv("ASSESSMENT_REFERENCE_MAP", str(default_ledger)))
-    grade_four_workers = int(os.getenv("ASSESSMENT_LEVEL4_WORKERS", "4"))
-    if not 1 <= grade_four_workers < 8:
-        raise ValueError("ASSESSMENT_LEVEL4_WORKERS 应为 1–7")
-    workers = {1: 8, 2: 8, 3: 8, 4: grade_four_workers, 5: 1}
     queue_lock = Lock()
 
     def read_batch(batch_id: str) -> tuple[Path, dict]:
@@ -152,7 +182,12 @@ def register_assessment(
                   "processing_s": state.get("processing_s"), "warnings": state.get("warnings", [])}
         snapshot = root / "assessment-result.json"
         if snapshot.is_file():
-            return result | _read_json(snapshot)
+            result.update(_read_json(snapshot))
+            # Derive the warning on read so older snapshots need no migration.
+            warnings = [w for w in result["warnings"] if w != LEGACY_METADATA_WARNING]
+            if result.get("hit") and not result["hit"].get("show_id"):
+                warnings.append("缺少考核原剧 ID")
+            return result | {"warnings": warnings}
         if state["status"] != "completed":
             return result
         return result | {"status": "running", "stage": "summarizing"}
@@ -169,8 +204,6 @@ def register_assessment(
             result["hit"] = {**reference, "show_id": str(show_id) if show_id else None,
                              "relative_path": relative_path, "score": first["score"],
                              "query": first["query"], "reference": first["reference"]}
-            if not (show_id and relative_path):
-                result["warnings"] = [*result["warnings"], "缺少考核原剧 ID 或原片相对路径"]
         return result
 
     def run_batch(path: Path):
@@ -197,11 +230,10 @@ def register_assessment(
                         logger.exception("无法汇总考核任务 %s", sample["job_id"])
                         atomic_write_json(snapshot, {"status": "failed", "error": "无法汇总查重结果"})
 
-                for level, group in groupby(batch["samples"], key=lambda sample: sample["level"]):
-                    update_batch(path, batch, status="running", active_level=level)
-                    with ThreadPoolExecutor(max_workers=workers[level]) as pool:
-                        for _ in pool.map(run_sample, group):
-                            pass
+                update_batch(path, batch, status="running", active_level=batch["level"])
+                with ThreadPoolExecutor(max_workers=ASSESSMENT_WORKERS) as pool:
+                    for _ in pool.map(run_sample, batch["samples"]):
+                        pass
                 update_batch(path, batch, status="completed", active_level=None)
             except Exception:
                 logger.exception("考核批次 %s 处理异常", batch["id"])
@@ -214,18 +246,38 @@ def register_assessment(
 
     @app.get("/v1/assessments/config")
     def assessment_config():
-        return {"workers": workers, "levels": LEVEL_NAMES}
+        return {"concurrency": ASSESSMENT_WORKERS, "levels": LEVEL_NAMES,
+                "workers": dict.fromkeys(range(1, len(LEVEL_NAMES) + 1), ASSESSMENT_WORKERS)}
 
-    @app.post("/v1/assessments", status_code=202)
+    @app.get("/v1/assessments")
+    def assessment_history(request: Request, mode: Literal["full", "single"]):
+        # Batch IDs grant access to results. Do not publish a directory of them to remote clients.
+        if (not request.client or request.client.host not in {"127.0.0.1", "::1"}
+                or request.url.hostname not in {"127.0.0.1", "::1", "localhost"}):
+            return []
+        history = []
+        for path in batches.glob("*.json"):
+            if not re.fullmatch(r"[0-9a-f]{32}", path.stem):
+                continue
+            try:
+                batch = _read_json(path)
+                if batch["mode"] != mode:
+                    continue
+                history.append({
+                    "id": path.stem, "level": batch["level"], "status": batch["status"],
+                    "count": len(batch["samples"]), "created_at": batch.get("created_at") or batch["updated_at"],
+                })
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.warning("无法读取考核批次 %s", path.stem)
+        return sorted(history, key=lambda item: item["created_at"], reverse=True)
+
     def submit_assessment(
-        background: BackgroundTasks, mode: str = Form(...), level: str | None = Form(None),
-        files: list[UploadFile] = File(...), paths: list[str] = Form(default=[]),
+        background: BackgroundTasks, mode: Annotated[str, Form()], files: Annotated[list[UploadFile], File()],
+        level: Annotated[str | None, Form()] = None, paths: Annotated[list[str] | None, Form()] = None,
     ):
-        selected = parse_level(level) if level else None
-        if mode not in {"full", "single"} or (mode == "single") != (selected is not None) or (level and selected is None):
+        selected = parse_level(level) if mode == "single" else None
+        if mode not in {"full", "single"} or (mode == "single" and selected is None):
             raise HTTPException(422, "请选择全量考核，或选择单级考核及其等级")
-        if len(files) > 251:
-            raise HTTPException(422, "每批最多提交 250 个 MP4 和一份样本清单")
         if sum(file.size or 0 for file in files) > MAX_BATCH_BYTES:
             raise HTTPException(413, "批次上传大小超过 50 GiB")
         batches.mkdir(exist_ok=True)
@@ -236,7 +288,7 @@ def register_assessment(
         saved = False
         try:
             with ExitStack() as stack:
-                samples, videos, open_file = _input_files(files, paths, selected, stack)
+                samples, videos, open_file = _input_files(files, paths or [], selected, stack)
                 available = MAX_BATCH_BYTES
                 for sample in samples:
                     job_id = uuid.uuid4().hex
@@ -254,8 +306,10 @@ def register_assessment(
                     })
                     records.append({"job_id": job_id, "level": sample.level, "sample_number": sample.sample_number,
                                     "filename": sample.filename, "stored_filename": filename})
+            created_at = now_iso()
             atomic_write_json(path, {"id": batch_id, "mode": mode, "level": selected, "samples": records,
-                                     "status": "queued", "active_level": None, "updated_at": now_iso()})
+                                     "status": "queued", "active_level": None,
+                                     "created_at": created_at, "updated_at": created_at})
             saved = True
         except AssessmentSizeError as exc:
             raise HTTPException(413, str(exc)) from exc
@@ -269,6 +323,9 @@ def register_assessment(
                     shutil.rmtree(root, ignore_errors=True)
         background.add_task(run_batch, path)
         return {"id": batch_id, "status": "queued"}
+
+    app.router.add_api_route("/v1/assessments", submit_assessment, methods=["POST"], status_code=202,
+                             route_class_override=_AssessmentUploadRoute)
 
     @app.get("/v1/assessments/{batch_id}")
     def assessment_status(batch_id: str):

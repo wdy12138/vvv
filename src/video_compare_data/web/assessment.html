@@ -6,8 +6,10 @@
   <title>视频查重考核</title>
   <link rel="stylesheet" href="/console-assets/shell.css?v=7">
   <link rel="stylesheet" href="/console-assets/workbench.css?v=8">
-  <link rel="stylesheet" href="/console-assets/assessment.css?v=1">
-  <script src="/console-assets/assessment.js?v=1" defer></script>
+  <link rel="stylesheet" href="/console-assets/assessment.css?v=4">
+  <script src="/console-assets/vendor/hls.light-1.7.3.min.js" defer></script>
+  <script src="/console-assets/evidence.js?v=1" defer></script>
+  <script src="/console-assets/assessment.js?v=6" defer></script>
 </head>
 <body class="studio">
   <header class="studio-header"><div class="wrap studio-header-inner">
@@ -63,15 +65,22 @@
     </div>
     <section class="results" aria-labelledby="assessment-results">
       <header class="section-head">
-        <div><h2 id="assessment-results">考核结果</h2><p id="batch-status" aria-live="polite">提交后可查看各级进度和查重结果。</p></div>
-        <a id="answer-card" class="button primary" download hidden>下载 Excel 答题卡</a>
+        <div><h2 id="assessment-results">考核结果</h2><p id="batch-status" aria-live="polite">提交后可查看处理进度和查重结果。</p></div>
+        <div class="batch-actions">
+          <label id="history-field" hidden>考核批次<select id="batch-history"></select></label>
+          <a id="answer-card" class="button primary" target="_blank" rel="noopener" hidden>下载 Excel 答题卡</a>
+        </div>
       </header>
-      <div id="grade-progress" class="assessment-grades"></div>
+      <div id="batch-progress" class="assessment-grade" hidden>
+        <strong id="progress-title"></strong>
+        <progress id="progress-bar" aria-label="考核进度"></progress>
+        <small id="progress-detail"></small>
+      </div>
       <div id="batch-empty" class="panel empty">等待开始考核</div>
       <p id="batch-warning" class="notice assessment-notice" role="status" hidden></p>
       <div id="sample-table" class="panel assessment-table" hidden>
         <table>
-          <thead><tr><th scope="col">样片</th><th scope="col">等级</th><th scope="col">状态</th><th scope="col">首条命中的原片</th><th scope="col">双侧时段</th><th scope="col">复核</th></tr></thead>
+          <thead><tr><th scope="col">样片</th><th id="level-column" scope="col" hidden>等级</th><th scope="col">状态</th><th scope="col">首条命中的原片</th><th scope="col">双侧时段</th><th scope="col">复核</th></tr></thead>
           <tbody id="sample-rows"></tbody>
         </table>
       </div>

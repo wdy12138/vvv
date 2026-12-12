@@ -208,6 +208,13 @@ def create_app():
     @asynccontextmanager
     async def lifespan(_app):
         try:
+            import cv2
+        except ImportError:
+            pass
+        else:
+            # Requests already run concurrently. Avoid starting a full CPU pool for each small frame.
+            cv2.setNumThreads(min(2, cv2.getNumThreads()))
+        try:
             if index is not None:
                 indexed = await asyncio.to_thread(library.prepare_binary_index)
                 logging.getLogger("uvicorn.error").info("dHash 索引启动检查完成，补齐 %d 集", indexed)

@@ -8,9 +8,7 @@ from pathlib import PurePosixPath
 from typing import BinaryIO
 from zipfile import ZipInfo
 
-
 LEVEL_NAMES = ("一级", "二级", "三级", "四级", "五级")
-SAMPLES_PER_LEVEL = 50
 MANIFEST_LIMIT = 4 * 1024 * 1024
 
 
@@ -61,7 +59,7 @@ def read_manifest(source: BinaryIO) -> tuple[dict, dict]:
         document = json.loads(raw.decode("utf-8-sig"))
         rows = document["样本"] if isinstance(document, dict) else document
         if not isinstance(rows, list):
-            raise ValueError
+            raise TypeError
         by_path = {}
         by_name = {}
         for row in rows:
@@ -81,7 +79,7 @@ def read_manifest(source: BinaryIO) -> tuple[dict, dict]:
 @dataclass(frozen=True)
 class AssessmentSample:
     relative_path: str
-    level: int
+    level: int | None
     sample_number: str
 
     @property
@@ -90,8 +88,17 @@ class AssessmentSample:
 
 
 def classify_samples(names: list[str], selected: int | None, manifest: tuple[dict, dict]) -> list[AssessmentSample]:
+    if not names:
+        raise AssessmentInputError("请至少提交一个 MP4 视频")
+    if selected is None:
+        paths = [PurePosixPath(name) for name in names]
+        counts = Counter(path.stem.casefold() for path in paths)
+        return [
+            AssessmentSample(str(path), None, path.stem if counts[path.stem.casefold()] == 1 else str(path.with_suffix("")))
+            for path in paths
+        ]
+
     by_path, by_name = manifest
-    counts: Counter[int] = Counter()
     seen = set()
     samples = []
     for name in names:
@@ -105,28 +112,18 @@ def classify_samples(names: list[str], selected: int | None, manifest: tuple[dic
                                 if (level := parse_level(part)) is not None), None)
         match = re.match(r"(T[1-5]|[1-5]级|[一二三四五]级)[_ .-]", path.name, re.IGNORECASE)
         filename_level = parse_level(match[1]) if match else None
-        levels = {level for level in (selected, directory_level, filename_level, entry[0] if entry else None)
-                  if level is not None}
-        if len(levels) != 1:
-            reason = "等级冲突" if levels else "缺少等级"
-            raise AssessmentInputError(f"{path.name} {reason}，请检查分级目录或样本清单")
-        level = levels.pop()
+        if any(level not in (None, selected) for level in (directory_level, filename_level, entry[0] if entry else None)):
+            raise AssessmentInputError(f"{path.name} 等级冲突，请检查分级目录或样本清单")
         number = entry[1] if entry else path.stem
-        key = level, number.casefold()
+        key = number.casefold()
         if key in seen:
-            raise AssessmentInputError(f"{LEVEL_NAMES[level - 1]}有重复的样片编号 {number}")
+            raise AssessmentInputError(f"{LEVEL_NAMES[selected - 1]}有重复的样片编号 {number}")
         seen.add(key)
-        counts[level] += 1
-        samples.append(AssessmentSample(name, level, number))
-    expected = [selected] if selected is not None else range(1, 6)
-    mismatches = [f"{LEVEL_NAMES[level - 1]} {counts[level]}/{SAMPLES_PER_LEVEL}" for level in expected
-                  if counts[level] != SAMPLES_PER_LEVEL]
-    if mismatches:
-        raise AssessmentInputError("视频数量不符合要求（" + "、".join(mismatches) + "）")
+        samples.append(AssessmentSample(name, selected, number))
 
     def sample_order(sample: AssessmentSample):
         parts = re.split(r"([0-9]+)", sample.sample_number.casefold())
         number = tuple(int(part) if index % 2 else part for index, part in enumerate(parts))
-        return sample.level, number, sample.relative_path
+        return number, sample.relative_path
 
     return sorted(samples, key=sample_order)

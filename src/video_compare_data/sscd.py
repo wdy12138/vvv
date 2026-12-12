@@ -13,7 +13,6 @@ from .errors import CommandError
 from .ffmpeg_service import FFmpegService
 from .utils import sha256_file
 
-
 logger = logging.getLogger(__name__)
 _VISIBLE_LUMA = [0] * 19 + [255] * 237
 _MODEL_MEAN_RGB = (124, 116, 104)
@@ -71,8 +70,8 @@ class SSCDEncoder:
         self._load_model(model_path, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 
     def _load_model(self, model_path: Path, mean: list[float], std: list[float]) -> None:
-        from PIL import Image
         import torch
+        from PIL import Image
 
         if self.device not in {"cpu", "mps"}:
             raise ValueError(f"{self.label}_DEVICE 必须为 cpu 或 mps")
@@ -131,10 +130,11 @@ class SSCDEncoder:
                     pixels.extend(_crop_and_fit_frame(frame, self.image_size).tobytes())
             return DecodedFrames(timestamps, pixels)
 
-    def encode_decoded(self, job: Path, decoded: DecodedFrames, *, query: bool = False):
+    def encode_decoded(self, job: Path, decoded: DecodedFrames, *, query: bool = False, upright_only: bool = False,
+                       skip_upright: bool = False):
         if not decoded.timestamps:
             return
-        rotations = range(self.query_rotations if query else 1)
+        rotations = range(int(skip_upright), self.query_rotations if query and not upright_only else 1)
         frame_bytes = self.image_size ** 2 * 3
         samples = memoryview(decoded.pixels)
         inference_s = 0.0

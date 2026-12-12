@@ -6,28 +6,38 @@ import math
 import os
 import sqlite3
 import tempfile
-from uuid import uuid4
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
 from difflib import SequenceMatcher
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from threading import BoundedSemaphore, Lock
+from uuid import uuid4
 
 from .catalog import initialize_catalog, update_series, upsert_series
 from .config import AnalysisConfig
 from .errors import VideoDataError
 from .ffmpeg_service import FFmpegService
-from .local_alignment import ALIGNMENT_MARGIN_S, MAX_ALIGNMENT_WINDOWS, AlignmentWindow, LocalAlignment, weak_windows
+from .local_alignment import (
+    ALIGNMENT_MARGIN_S,
+    MAX_ALIGNMENT_WINDOWS,
+    AlignmentWindow,
+    LocalAlignment,
+    weak_windows,
+)
 from .utils import normalize_text, now_iso
 from .vector_search import (
-    MAX_DHASH_DISTANCE, SSCD_GEOMETRY_MAX_RELAXATION, SSCD_SHORT_QUERY_MAX_SECONDS, MilvusFrameIndex,
+    MAX_DHASH_DISTANCE,
+    SSCD_GEOMETRY_MAX_RELAXATION,
+    SSCD_SHORT_QUERY_MAX_SECONDS,
+    MilvusFrameIndex,
     fingerprint_values,
 )
-from .visual_geometry import SHORT_MATCH_STEP, CropVerifier, open_video
 from .video_panels import VideoPanels, detect_video_panels
-
+from .visual_geometry import SHORT_MATCH_STEP, CropVerifier, open_video
+from .visual_trace import corroborated_window, panel_support, pixels, verify_tracks
 
 logger = logging.getLogger(__name__)
 
@@ -283,23 +293,49 @@ class ReferenceLibrary:
                 video_path: Path | None = None, visual_only: bool = False) -> dict:
         query = features(manifest, self.text_sources)
         filename = manifest["source"]["filename"]
+        if video_path is not None:
+            query["source_path"] = video_path
+            query["background_candidates"] = set()
         if visual_only:
             query["text"] = []
         elif self.text_index is not None:
             query["text"] = self.text_index.recover_subtitles(job_id, query["text"])
+        report = None
         if video_path is not None and query["frames"] and not audit_lexical:
             try:
                 panels = detect_video_panels(video_path, query["duration_s"])
                 if panels is not None:
-                    return self._compare_panels(query, job_id, filename, video_path, panels)
+                    report = self._compare_panels(query, job_id, filename, video_path, panels)
             except ImportError:
                 pass
             except (OSError, VideoDataError):
                 logger.warning("拼屏分窗失败，继续整帧查重 job=%s", job_id, exc_info=True)
                 report = self._compare_query(query, job_id, filename)
                 report["warnings"].append("无法按子画面查重，本次已使用整帧检索。")
-                return report
-        return self._compare_query(query, job_id, filename, audit_lexical=audit_lexical)
+        if report is None:
+            report = self._compare_query(query, job_id, filename, audit_lexical=audit_lexical)
+        if video_path is not None and not audit_lexical and self.vector_index is not None:
+            from .visual_rescue import repair_short_matches
+
+            try:
+                additions = repair_short_matches(self, query, video_path, report)
+            except Exception:
+                logger.exception("短镜头补充核验失败 job=%s", job_id)
+                report["warnings"].append("短镜头补充核验未完成，保留已有匹配。")
+            else:
+                if additions:
+                    hits = _deduplicate_comparison_hits(report["hits"] + additions)
+                    report["hits"] = _rank_visual_hits(hits)[:100]
+                    report["hit_count"] = len(hits)
+            if report.get("visual_models") and query["duration_s"] <= SSCD_SHORT_QUERY_MAX_SECONDS:
+                from .visual_timing import refine_short_clocks
+
+                try:
+                    refine_short_clocks(self, video_path, report["hits"])
+                except Exception:
+                    logger.exception("短片段时间精校未完成 job=%s", job_id)
+                    report["warnings"].append("短片段时间精校未完成，保留已有定位。")
+        return report
 
     def _compare_panels(self, query, job_id, filename, video_path: Path, panels: VideoPanels) -> dict:
         ffmpeg = FFmpegService(AnalysisConfig.from_env())
@@ -314,15 +350,25 @@ class ReferenceLibrary:
         report = None
         with tempfile.TemporaryDirectory(prefix="video-panels-") as scratch:
             workspace = Path(scratch)
-            clips = ffmpeg.crop_panels(video_path, workspace, panels.regions)
-            for region, clip in zip(regions, clips):
+            whole = (0, 0, panels.width // 2 * 2, panels.height // 2 * 2)
+            crops = [rect for rect in panels.regions if rect != whole]
+            files = dict(zip(crops, ffmpeg.crop_panels(video_path, workspace, crops))) if crops else {}
+            for region, rect in zip(regions, panels.regions):
+                clip = files.get(rect, video_path)
                 try:
-                    frames, _ = ffmpeg.extract_analysis_frames(
-                        clip, workspace / clip.stem, visual_fps=query["fps"],
-                    )
+                    frames = query["frames"]
+                    if rect != whole:
+                        frames, _ = ffmpeg.extract_analysis_frames(
+                            clip, workspace / clip.stem, visual_fps=query["fps"],
+                        )
                     if not frames:
                         raise VideoDataError("子画面未抽到视频帧")
-                    panel_query = query | {"frames": frames, "text": [], "sha256": ""}
+                    panel_query = query | {"frames": frames, "text": [], "sha256": "", "panel_view": True}
+                    if rect == whole and len(crops) == 1:
+                        x,y,w,h = crops[0]
+                        left,top,right,bottom = x/panels.width,y/panels.height,(x+w)/panels.width,(y+h)/panels.height
+                        parts = [(0.,0.,left,1.), (right,0.,1.,1.), (0.,0.,1.,top), (0.,bottom,1.,1.)]
+                        panel_query["visible_region"] = max(parts,key=lambda r:(r[2]-r[0])*(r[3]-r[1]))
                     report = self._compare_query(panel_query, job_id, filename, video_path=clip)
                 except (OSError, VideoDataError):
                     logger.warning("子画面 %s 检索失败 job=%s", region["id"], job_id, exc_info=True)
@@ -374,7 +420,8 @@ class ReferenceLibrary:
             video_path is None and self.local_alignment_mode != "off"
             and query["duration_s"] <= SSCD_SHORT_QUERY_MAX_SECONDS
         ) else None
-        media = {"video_path": video_path} if video_path is not None else {}
+        source_path = video_path or query.get("source_path")
+        media = {"video_path": source_path} if source_path is not None else {}
         warnings = []
         searched_models: list[str] = []
         text_audit = {} if audit_lexical else None
@@ -391,11 +438,54 @@ class ReferenceLibrary:
                 logger.exception("Milvus 检索失败，回退到本地 dHash")
                 warnings.append("Milvus 或 SSCD 暂不可用，本次已使用本地 dHash 比对。")
         descriptor_kinds = ("sscd", "isc21") if "isc21" in searched_models else ("sscd",)
-        if candidates is not None:
+        traced = []
+        corroborated = False
+        pixel_checked = False
+        weak_panel = False
+        panel = query.get("panel_view", False)
+        if candidates and query["duration_s"] <= SSCD_SHORT_QUERY_MAX_SECONDS and any(
+            route.endswith("_vote") for routes in candidates.values() for route in routes
+        ):
+            # The residual comparison requires a mostly unmodified background.
+            # Reuse upright neighbours to avoid decoding every cropped reference twice.
+            if "background_candidates" in query and (not panel or query.get("visible_region")):
+                for ref, routes in candidates.items():
+                    support = {p["query_s"] for kind, minimum in (("sscd", .46), ("isc21", .57))
+                               for p in routes.get(kind + "_vote", ())
+                               if p["rank"] <= 4 and p["similarity"] >= minimum}
+                    if len(support) >= max(2, math.ceil(query["duration_s"] * .25)):
+                        query["background_candidates"].add(ref)
+            corroborated = corroborated_window(candidates, query["duration_s"], query["fps"])
+            if not corroborated:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="pixel-trace-") as temporary, closing(self.connect()) as db:
+                        scratch = Path(temporary)
+                        source = source_path or self._comparison_source(job_id, filename, scratch / "query")
+                        if source is not None:
+                            duration = query["duration_s"]
+                            thumbnails = pixels(source, 0, duration)
+                            traced = verify_tracks(self, db, source, scratch, candidates, duration,
+                                                   budget=2 if panel else 3, query_frames=thumbnails, region=query.get("visible_region"))
+                            pixel_checked = True
+                            coverage = [(h["query"]["start_s"], h["query"]["end_s"]) for h in traced]
+                            if not any(b-a >= .75*duration for a,b in coverage):
+                                weak_panel = bool(panel and not traced and not panel_support(candidates))
+                                extra = self.vector_index.crop_votes(source, job_id, duration, coverage, candidates, query["fps"],
+                                                                     sparse_panel=weak_panel)
+                                if weak_panel and panel_support(extra):
+                                    weak_panel = False
+                                traced.extend(verify_tracks(self, db, source, scratch, extra, duration,
+                                                            previous=traced, budget=1 if weak_panel else (3 if panel else 10), query_frames=thumbnails, region=query.get("visible_region")))
+                except Exception:
+                    logger.warning("无法核验候选原片 job=%s", job_id, exc_info=True)
+            candidates = {ref: {k: pts for k, pts in routes.items() if not k.endswith("_vote")}
+                          for ref, routes in candidates.items() if any(not k.endswith("_vote") for k in routes)}
+        full_trace = any(hit["query"]["end_s"] - hit["query"]["start_s"] >= .85 * query["duration_s"] for hit in traced)
+        if candidates is not None and not (full_trace or corroborated or weak_panel):
             for kind in descriptor_kinds:
                 try:
                     for ref, points in self._verify_crop_candidates(
-                        job_id, filename, query, candidates, kind=kind, **media,
+                        job_id, filename, query, candidates, kind=kind, **({"limit": 1 if panel else 2} if pixel_checked else {}), **media,
                     ).items():
                         candidates[ref].setdefault(kind, []).extend(points)
                 except Exception:
@@ -427,7 +517,7 @@ class ReferenceLibrary:
                 logger.exception("文字索引检索失败，回退到本地文字比对")
                 text_backend = "direct"
                 warnings.append("文字索引暂不可用，本次已使用本地文字比对。")
-        hits = []
+        hits = list(traced)
         shadow_hits = []
         shadow_groups = {ref: _group_text_pairs(pairs)
                          for ref, pairs in text_audit.pop("mysql_pairs", {}).items()} if audit_lexical else {}
@@ -472,12 +562,12 @@ class ReferenceLibrary:
                 if audit_lexical:
                     shadow_hits.extend(compare_reference(query, reference, descriptor, anchors=anchors,
                                                         text_groups=shadow_groups.get(row["id"], [])))
-        if candidates is not None and (not hits or (audit_lexical and not shadow_hits)):
+        if candidates is not None and (not hits or (audit_lexical and not shadow_hits)) and not (pixel_checked and panel):
             fallback_hits = []
             for kind in descriptor_kinds:
                 try:
                     verified = self._verify_crop_candidates(
-                        job_id, filename, query, candidates, kind=kind, adaptive=True, **media,
+                        job_id, filename, query, candidates, kind=kind, adaptive=True, **({"limit": 1 if panel else 2} if pixel_checked else {}), **media,
                     )
                 except Exception:
                     logger.exception("%s 画面几何兜底验证不可用", kind)
@@ -511,7 +601,9 @@ class ReferenceLibrary:
                     logger.exception("局部时间对齐不可用")
                     warnings.append("局部时间对齐不可用，保留原有匹配。")
             try:
-                supplementary = self._supplement_short_matches(job_id, filename, query, candidates, hits, **media)
+                verification = {"budget": 1 if panel else 4} if pixel_checked else {}
+                supplementary = [] if weak_panel else self._supplement_short_matches(job_id, filename, query, candidates, hits,
+                                                               **media, **verification)
             except Exception:
                 logger.exception("短片段几何验证不可用")
                 warnings.append("短片段几何验证不可用。")
@@ -596,7 +688,7 @@ class ReferenceLibrary:
         return results
 
     def _verify_crop_candidates(self, job_id, filename, query, candidates, *, adaptive: bool = False,
-                                video_path: Path | None = None, kind: str = "sscd"):
+                                video_path: Path | None = None, kind: str = "sscd", limit: int = 6):
         index = self.vector_index
         threshold = index.isc21_candidate_score if kind == "isc21" else index.sscd_candidate_score
         tracks = []
@@ -631,7 +723,7 @@ class ReferenceLibrary:
                 return verified_by_ref
             with open_video(query_path) as query_video, closing(self.connect()) as db:
                 verifier = CropVerifier(query_video)
-                for _, _, ref, chain, rate, stride in sorted(tracks, key=lambda track: track[:3])[:6]:
+                for _, _, ref, chain, rate, stride in sorted(tracks, key=lambda track: track[:3])[:limit]:
                     row = db.execute("SELECT filename FROM reference_video WHERE id = ?", (ref,)).fetchone()
                     if not row:
                         continue
@@ -661,7 +753,8 @@ class ReferenceLibrary:
             return local
         return index.resolve_source(root, directory) if index.resolve_source else None
 
-    def _supplement_short_matches(self, job_id, filename, query, candidates, existing_hits, *, video_path: Path | None = None):
+    def _supplement_short_matches(self, job_id, filename, query, candidates, existing_hits, *, video_path: Path | None = None,
+                                  budget: int | None = None):
         covered = [span for hit in existing_hits if (span := _short_match_coverage(hit)) is not None]
 
         def accounted_for(seconds):
@@ -692,9 +785,17 @@ class ReferenceLibrary:
             verifier = CropVerifier(stack.enter_context(open_video(query_path)))
             db = stack.enter_context(closing(self.connect()))
             opened = {}
+            attempted = set()
             for kind, ref, point in sorted(shortlist, key=lambda item: -item[2]["similarity"]):
                 if accounted_for(point["query_s"] + SHORT_MATCH_STEP / 2):
                     continue
+                if budget is not None:
+                    key = (ref, round(point["reference_s"]-point["query_s"]), int(point["query_s"]))
+                    if key in attempted:
+                        continue
+                    if len(attempted) >= budget:
+                        break
+                    attempted.add(key)
                 if ref not in opened:
                     opened[ref] = None
                     row = db.execute("SELECT id, title, episode, filename, duration_s, source_hash, sampling_fps "
@@ -1036,21 +1137,87 @@ def _rank_visual_hits(hits):
 
 
 def _deduplicate_comparison_hits(hits: list[dict]) -> list[dict]:
-    def hit_order(hit):
-        return -hit["score"], -hit["preview"]["duration_s"], hit["reference_video"]["id"]
+    def region_key(hit):
+        region = hit.get("query_region")
+        if not region:
+            return None
+        box = tuple(region[k] for k in ("x", "y", "width", "height"))
+        width, height = region.get("frame_width"), region.get("frame_height")
+        # Panel detection rounds the whole frame down to even dimensions;
+        # supplemental searches may return that same view without a region.
+        if width and height and box in ((0, 0, width, height), (0, 0, width // 2 * 2, height // 2 * 2)):
+            return None
+        return box
 
+    def pixel_error(hit):
+        distances = [a["distance"] for a in hit.get("anchors", ())
+                     if a.get("metric") == "crop_correlation"]
+        return median(distances) if len(distances) >= 2 else None
+
+    def hit_order(hit):
+        error = pixel_error(hit)
+        return (-hit["score"], -hit["preview"]["duration_s"], hit["reference_video"]["id"],
+                error if error is not None else math.inf)
+
+    def extension(inner, outer):
+        if inner["reference_video"]["id"] != outer["reference_video"]["id"]:
+            return False
+        if abs(inner.get("reference_rate", 1) - 1) > .1 or abs(outer.get("reference_rate", 1) - 1) > .1:
+            return False
+        q0, q1 = inner["query"]["start_s"], inner["query"]["end_s"]
+        delta = inner["reference"]["start_s"] - q0
+        if not all(outer[side]["start_s"] <= inner[side]["start_s"] + .25
+                   and outer[side]["end_s"] >= inner[side]["end_s"] - .25 for side in ("query", "reference")):
+            return False
+        if outer["preview"]["duration_s"] <= inner["preview"]["duration_s"] + .5:
+            return False
+        points = sorted({p["query_s"] for p in outer.get("anchors", ())
+                         if p.get("metric") == "crop_correlation" and p["distance"] <= .30
+                         and abs(p["reference_s"] - p["query_s"] - delta) <= .6})
+        return (len(points) >= 5 and sum(t < q0 - .25 or t >= q1 for t in points) >= 2
+                and max(b-a for a, b in pairwise(points)) <= 1.5)
     by_reference = defaultdict(list)
     unique = []
     for hit in sorted(hits, key=hit_order):
-        ref = hit["reference_video"]["id"]
+        ref = hit["reference_video"]["id"], region_key(hit)
         # Independent verification passes can return a tighter window inside the same match.
         existing = next((other for other in by_reference[ref] if _overlap(hit, other, minimum=.8)), None)
         if existing is not None:
-            _merge_route_scores(existing, hit)
             existing_kinds = existing.get("kinds", [])
             hit_kinds = hit.get("kinds", [])
+            if extension(existing, hit):
+                # The extra time on both timelines has its own verified pixels.
+                # Preserve the strongest route score while displaying the supported endpoints.
+                replacement = dict(hit)
+                _merge_route_scores(replacement, existing)
+                replacement["score"] = max(existing["score"], hit["score"])
+                unique[unique.index(existing)] = replacement
+                by_reference[ref][by_reference[ref].index(existing)] = replacement
+                existing = replacement
+            else:
+                _merge_route_scores(existing, hit)
             if {"sscd", "isc21"} <= (set(existing_kinds) | set(hit_kinds)):
                 existing["kinds"] = list(dict.fromkeys(existing_kinds + hit_kinds))
+            continue
+        query = hit["query"]
+        # Competing clocks for exactly the same verified pixels are alternatives.
+        # Combining their reference endpoints would invent an intervening scene.
+        if any(
+            other["query"]["start_s"] == query["start_s"]
+            and other["query"]["end_s"] == query["end_s"]
+            and pixel_error(other) is not None
+            and pixel_error(hit) is not None
+            for other in by_reference[ref]
+        ):
+            continue
+        # A weaker, fully covered query window adds no coverage. Keep its different alignment out of route fusion.
+        if any(
+            other["score"] > hit["score"]
+            and other["query"]["start_s"] <= query["start_s"]
+            and query["end_s"] <= other["query"]["end_s"]
+            and (other["query"]["start_s"] < query["start_s"] or query["end_s"] < other["query"]["end_s"])
+            for other in by_reference[ref]
+        ):
             continue
         by_reference[ref].append(hit)
         unique.append(hit)

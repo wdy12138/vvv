@@ -11,8 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
 
+from .config import AnalysisConfig
+from .ffmpeg_service import FFmpegService
 from .sscd import DecodedFrames, ISC21Encoder, SSCDEncoder
-
 
 MAX_DHASH_DISTANCE = 9
 SSCD_GEOMETRY_MAX_RELAXATION = .08
@@ -243,10 +244,17 @@ class MilvusFrameIndex:
 
         with ThreadPoolExecutor(max_workers=1 + len(models)) as executor:
             binary = executor.submit(self._find_binary, job_id, frames)
-            descriptors = [(kind, executor.submit(
-                self._find_descriptor, kind, name, encoder, job_id, filename, payload, video_path,
-                retain=kind == "sscd" and query_embeddings is not None,
-            )) for kind, name, encoder in models]
+            descriptors = []
+            sscd_future = None
+            for kind, name, encoder in models:
+                future = executor.submit(
+                    self._find_descriptor, kind, name, encoder, job_id, filename, payload, video_path,
+                    retain=kind == "sscd" and query_embeddings is not None,
+                    corroborating=sscd_future if kind == "isc21" else None,
+                )
+                descriptors.append((kind, future))
+                if kind == "sscd":
+                    sscd_future = future
 
             # Preserve candidate and warning order regardless of when each route finishes.
             anchors = binary.result()
@@ -277,16 +285,162 @@ class MilvusFrameIndex:
             self._search(self.binary_name, kind, "HAMMING", vectors, job_id, anchors)
         return anchors
 
-    def _find_descriptor(self, kind, name, encoder, job_id, filename, payload, video_path, *, retain):
+    def _find_descriptor(self, kind, name, encoder, job_id, filename, payload, video_path, *, retain, corroborating=None):
         media = {"resolve_source": self.resolve_source} if self.resolve_source else {}
         if video_path is not None:
             media["video_path"] = video_path
-        vectors = encoder.encode(self.jobs_dir / job_id, filename, payload["frames"], payload["fps"], query=True, **media)
-        retained = list(vectors) if retain else None
+        job = self.jobs_dir / job_id
+        short = payload.get("duration_s", float("inf")) <= SSCD_SHORT_QUERY_MAX_SECONDS
         embeddings = defaultdict(lambda: defaultdict(list))
+        if (short and kind == "isc21" and corroborating is not None and isinstance(encoder, ISC21Encoder)
+                and len(payload["frames"]) >= 8 * encoder.frame_stride):
+            decoded = encoder.decode(job, filename, payload["frames"], payload["fps"], query=True, **media)
+            count = len(decoded.timestamps)
+            checkpoints = set(range(0, count, 2)) | ({count - 1} if count else set())
+            frame_bytes = encoder.image_size ** 2 * 3
+            def probe(indices):
+                subset = DecodedFrames([decoded.timestamps[i] for i in indices],
+                                       b"".join(decoded.pixels[i*frame_bytes:(i+1)*frame_bytes] for i in indices))
+                vectors = encoder.encode_decoded(job, subset, query=True)
+                self._search(name, kind, "COSINE", vectors, job_id, embeddings, collect_probes=True)
+            probe(sorted(checkpoints))
+            try:
+                other, _ = corroborating.result()
+            except Exception:
+                logger.debug("另一召回路未能交叉验证，ISC21 检索剩余帧", exc_info=True)
+                other = {}
+            complete = set(decoded.timestamps)
+            sampled = {decoded.timestamps[i] for i in checkpoints}
+            for ref in other.keys() & embeddings.keys():
+                clocks = defaultdict(lambda: defaultdict(set))
+                for route, points, min_score in (
+                    ("sscd", other[ref].get("sscd_vote", ()), .57),
+                    ("isc21", embeddings[ref].get("isc21_vote", ()), .66),
+                ):
+                    for point in points:
+                        if point["rank"] > 4 or point["similarity"] < min_score:
+                            continue
+                        delta = point["reference_s"] - point["query_s"]
+                        for phase in (0., .5):
+                            clocks[phase, math.floor(delta + phase)][route].add(point["query_s"])
+                if any(c["sscd"] == complete and c["isc21"] == sampled for c in clocks.values()) and len(sampled) >= 4:
+                    embeddings[ref]["isc21_vote"][0]["complete_crosscheck"] = True
+                    return embeddings, None
+            probe([i for i in range(count) if i not in checkpoints])
+            return embeddings, None
+        if short and kind == "sscd" and isinstance(encoder, SSCDEncoder) and encoder.query_rotations > 1:
+            decoded = encoder.decode(job, filename, payload["frames"], payload["fps"], query=True, **media)
+            upright = list(encoder.encode_decoded(job, decoded, query=True, upright_only=True))
+            self._search(name, kind, "COSINE", upright, job_id, embeddings, collect_probes=True)
+            # A single unit-rate match must explain every sampled instant before its
+            # rotations are redundant. A cut or a rotated insert keeps the full search.
+            times = {t for t, _ in upright}
+            complete = False
+            if len(times) >= 4:
+                for evidence in embeddings.values():
+                    clocks = defaultdict(set)
+                    for p in evidence.get(kind, ()):
+                        if p["distance"] > .42:
+                            continue
+                        delta = p["reference_s"] - p["query_s"]
+                        for phase in (0., .5):
+                            clocks[phase, math.floor(delta + phase)].add(p["query_s"])
+                    if any(group == times for group in clocks.values()):
+                        complete = True
+                        break
+            retained = upright if retain else None
+            if not complete:
+                rotated = encoder.encode_decoded(job, decoded, query=True, skip_upright=True)
+                if retain:
+                    rotated = list(rotated)
+                    retained.extend(rotated)
+                self._search(name, kind, "COSINE", rotated, job_id, embeddings, collect_probes=True,
+                             allow_upright_votes=False)
+            return embeddings, retained
+        vectors = encoder.encode(job, filename, payload["frames"], payload["fps"], query=True, **media)
+        retained = list(vectors) if retain else None
         self._search(name, kind, "COSINE", retained if retained is not None else vectors, job_id, embeddings,
-                     collect_probes=payload.get("duration_s", float("inf")) <= SSCD_SHORT_QUERY_MAX_SECONDS)
+                     collect_probes=short)
         return embeddings, retained
+
+    def crop_votes(self, path: Path, job_id: str, duration: float, covered, initial=None, query_fps=2., *, sparse_panel=False):
+        import cv2
+        import numpy as np
+
+        # A repeated view changes object scale without changing the reference descriptors.
+        # Only unresolved time intervals pay for the extra upright inference.
+        size = 256
+        fps = 2
+        ffmpeg = FFmpegService(AnalysisConfig.from_env())
+        raw = ffmpeg.extract_rgb_samples(path, fps=fps, stride=1, size=size)
+        frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, size, size, 3)
+        samples = [
+            (i / fps + 0.25, frame)
+            for i, frame in enumerate(frames)
+            if i / fps < duration and not any(a <= i / fps + 0.25 < b for a, b in covered)
+        ]
+        votes = defaultdict(lambda: defaultdict(list))
+        if not samples:
+            return votes
+
+        def route(kind, name, encoder):
+            result = defaultdict(lambda: defaultdict(list))
+            seen = set()
+            for ref, routes in (initial or {}).items():
+                for point in routes.get(kind + "_vote", ()):
+                    center = point["query_s"] + 0.5 / query_fps
+                    if not any(a <= center < b for a, b in covered):
+                        result[ref][kind + "_vote"].append(point | {"query_s": center})
+                        seen.add(round(center, 5))
+            if sparse_panel and kind == "isc21":
+                return result
+            for tiled in (False, True):
+                selected = samples if tiled else [(q, f) for q, f in samples if round(q, 5) not in seen]
+                if sparse_panel:
+                    selected = selected[::2]
+                if not selected:
+                    continue
+                timestamps = [q for q, _ in selected]
+                images = [
+                    cv2.resize(
+                        np.tile(f, (2, 2, 1)) if tiled else f,
+                        (encoder.image_size, encoder.image_size),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+                    for _, f in selected
+                ]
+                vectors = encoder.encode_decoded(
+                    self.jobs_dir / job_id, DecodedFrames(timestamps, np.stack(images).tobytes()),
+                    query=True, upright_only=True,
+                )
+                self._search(
+                    name,
+                    kind,
+                    "COSINE",
+                    vectors,
+                    job_id,
+                    result,
+                    collect_probes=True,
+                    votes_only=True,
+                    view="tile" if tiled else "original",
+                )
+            return result
+
+        models = [
+            (kind, name, encoder)
+            for kind, name, encoder in (
+                ("sscd", self.sscd_name, self.encoder),
+                ("isc21", self.isc21_name, self.isc21_encoder),
+            )
+            if encoder is not None and not encoder.crop_and_fit
+        ]
+        with ThreadPoolExecutor(max_workers=max(1, len(models))) as pool:
+            futures = [pool.submit(route, *model) for model in models]
+            for future in futures:
+                for ref, routes in future.result().items():
+                    for key, points in routes.items():
+                        votes[ref][key].extend(points)
+        return votes
 
     def embedding_window(self, episode_id: str, start: float, end: float) -> list:
         field = "timestamp_ms" if self.asset_locations else "timestamp_s"
@@ -299,7 +453,7 @@ class MilvusFrameIndex:
         )
         return sorted(((row[field] / scale, row["vector"]) for row in rows), key=lambda pair: pair[0])
 
-    def _search(self, name, kind, metric, vectors, job_id, anchors, *, collect_probes=False):
+    def _search(self, name, kind, metric, vectors, job_id, anchors, *, collect_probes=False, votes_only=False, view="original", allow_upright_votes=True):
         if kind == "isc21":
             encoder = self.isc21_encoder
             minimum, candidate = self.isc21_min_score, self.isc21_candidate_score
@@ -311,6 +465,7 @@ class MilvusFrameIndex:
             params = {"ef": max(64, self.top_k)}
         else:
             params = {"nprobe": 16} if self.binary_type == "BIN_IVF_FLAT" else {}
+        observed = set()
         for batch in batches(vectors, 64):
             results = self.client.search(
                 name, data=[vector for _, vector in batch], anns_field="vector",
@@ -322,14 +477,23 @@ class MilvusFrameIndex:
                 consistency_level="Strong", timeout=25,
             )
             for (timestamp, _), hits in zip(batch, results):
+                upright = allow_upright_votes and (timestamp not in observed or votes_only)
+                observed.add(timestamp)
                 for rank, hit in enumerate(hits):
                     distance = hit["distance"]
-                    if collect_probes and rank < 2 and distance >= .22:
+                    if collect_probes and rank < 32 and distance >= .16:
                         row = hit["entity"]
                         reference_s = row["timestamp_ms"] / 1000 if self.asset_locations else row["timestamp_s"]
-                        anchors[row["episode_id"]][kind + "_probe"].append({
-                            "query_s": timestamp, "reference_s": reference_s, "similarity": distance,
-                        })
+                        if upright:
+                            anchors[row["episode_id"]][kind + "_vote"].append({
+                                "query_s": timestamp, "reference_s": reference_s, "similarity": distance, "rank": rank + 1, "view": view,
+                            })
+                        if not votes_only and rank < 2 and distance >= .22:
+                            anchors[row["episode_id"]][kind + "_probe"].append({
+                                "query_s": timestamp, "reference_s": reference_s, "similarity": distance,
+                            })
+                    if votes_only:
+                        continue
                     if metric == "COSINE" and distance < fallback:
                         continue
                     if metric == "HAMMING" and distance > MAX_DHASH_DISTANCE:

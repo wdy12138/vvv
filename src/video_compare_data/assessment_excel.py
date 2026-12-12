@@ -9,21 +9,22 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from .assessment_input import LEVEL_NAMES
 
-
 TEMPLATE = Path(__file__).with_name("web") / "assessment-template.xlsx"
 
 
 def answer_values(sample: dict) -> list:
     level = sample["level"]
-    values = [sample["sample_number"], sample["filename"], None, None, None, LEVEL_NAMES[level - 1],
-              None, None, None, None, None, sample.get("duration_s") if level >= 4 else None]
+    label = LEVEL_NAMES[level - 1] if level is not None else None
+    use_duration = level in (4, 5)
+    values = [sample["sample_number"], sample["filename"], None, None, None, label,
+              None, None, None, None, None, sample.get("duration_s") if use_duration else None]
     hit = sample.get("hit")
     if hit:
         start, end = (round(hit["reference"][key], 3) for key in ("start_s", "end_s"))
         query_start, query_end = (round(hit["query"][key], 3) for key in ("start_s", "end_s"))
         values[2:5] = [hit.get("show_id"), hit.get("episode"), hit.get("relative_path")]
         values[6:11] = [f"{start:g}–{end:g}", start, end, query_start, query_end]
-        if level <= 3:
+        if not use_duration:
             values[11] = round(query_end - query_start, 3)
     return values
 
@@ -52,22 +53,45 @@ def _worksheet(original: bytes, samples: list, active: bool) -> bytes:
     return before + data.replace(b"<sheetData>", b"<sheetData>" + header, 1) + after
 
 
+def _full_workbook_part(name: str, data: bytes) -> bytes:
+    # Reuse the template's first sheet and remove all links to the other tabs.
+    if name == "xl/workbook.xml":
+        data = re.sub(rb'<sheet [^>]*sheetId="[2-5]"[^>]*/>', b"", data)
+        data = re.sub(rb'<definedName [^>]*localSheetId="[1-4]"[^>]*>.*?</definedName>', b"", data)
+        data = data.replace(LEVEL_NAMES[0].encode(), "全量考核".encode())
+    elif name in {"xl/_rels/workbook.xml.rels", "[Content_Types].xml"}:
+        data = re.sub(rb'<(?:Relationship|Override) [^>]*worksheets/sheet[2-5]\.xml"[^>]*/>', b"", data)
+    elif name == "docProps/app.xml":
+        data = data.replace(b"<vt:i4>5</vt:i4>", b"<vt:i4>1</vt:i4>")
+        data = re.sub(rb'<TitlesOfParts>.*?</TitlesOfParts>',
+                      '<TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>全量考核</vt:lpstr>'
+                      '</vt:vector></TitlesOfParts>'.encode(), data)
+    return data
+
+
 def build_answer_card(samples: list[dict], selected_level: int | None) -> bytes:
-    sheets = {f"xl/worksheets/sheet{level}.xml": [sample for sample in samples if sample["level"] == level]
-              for level in range(1, 6)}
-    active = selected_level or 1
+    # Existing graded batches still use the original five-sheet answer card.
+    full = selected_level is None and all(sample["level"] is None for sample in samples)
+    labels = ("全量考核",) if full else LEVEL_NAMES
+    sheets = {f"xl/worksheets/sheet{level}.xml": samples if full else [s for s in samples if s["level"] == level]
+              for level in range(1, len(labels) + 1)}
+    active = 1 if full else selected_level or min((sample["level"] for sample in samples), default=1)
     target = BytesIO()
     with ZipFile(TEMPLATE) as source, ZipFile(target, "w", compression=ZIP_DEFLATED) as output:
         for name in source.namelist():
+            if name.startswith("xl/worksheets/sheet") and name not in sheets:
+                continue
             data = source.read(name)
+            if full:
+                data = _full_workbook_part(name, data)
             if name in sheets:
                 data = _worksheet(data, sheets[name], name == f"xl/worksheets/sheet{active}.xml")
             if name == "xl/workbook.xml":
                 data = data.replace(b"<workbookView ", f'<workbookView activeTab="{active - 1}" '.encode(), 1)
-                for level, label in enumerate(LEVEL_NAMES, 1):
+                for level, label in enumerate(labels, 1):
                     count = len(sheets[f"xl/worksheets/sheet{level}.xml"])
                     data = data.replace(f"{label}!$A$1:$L$26".encode(), f"{label}!$A$1:$L${count + 1}".encode())
             if name == "xl/sharedStrings.xml":
-                data = re.sub(rb'<sst([^>]*?) count="\d+"', rb'<sst\1 count="60"', data, count=1)
+                data = re.sub(rb' count="\d+"', f' count="{12 * len(labels)}"'.encode(), data, count=1)
             output.writestr(name, data)
     return target.getvalue()

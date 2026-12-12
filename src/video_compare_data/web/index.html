@@ -8,7 +8,8 @@
   <link rel="stylesheet" href="/console-assets/workbench.css?v=8">
   <link rel="stylesheet" href="/console-assets/library.css?v=7">
   <script src="/console-assets/vendor/hls.light-1.7.3.min.js" defer></script>
-  <script src="/console-assets/workbench.js?v=22" defer></script>
+  <script src="/console-assets/evidence.js?v=1" defer></script>
+  <script src="/console-assets/workbench.js?v=24" defer></script>
   <script src="/console-assets/library.js?v=7" defer></script>
 </head>
 <body class="studio">
@@ -170,23 +171,5 @@
     </form>
   </dialog>
 
-  <dialog id="evidence-dialog" class="evidence-dialog" aria-labelledby="evidence-title">
-    <header class="dialog-head"><div><h2 id="evidence-title">片段对照</h2><p id="evidence-subtitle"></p></div><button data-close class="button icon-button" type="button" aria-label="关闭" title="关闭"><span class="studio-icon icon-close" aria-hidden="true"></span></button></header>
-    <div class="dialog-body">
-      <div class="video-pair">
-        <section id="query-preview"><h3>上传片段</h3><p id="query-range"></p><video id="query-video" controls playsinline preload="metadata"></video></section>
-        <section><h3 id="reference-label">库内片段</h3><p id="reference-range"></p><video id="reference-video" controls playsinline preload="metadata" muted></video></section>
-      </div>
-      <div class="player-actions" id="pair-actions">
-        <button class="button primary" id="replay" type="button">从头对照播放</button>
-        <button class="button" id="pause" type="button">播放两侧</button>
-        <span id="play-status" aria-live="polite"></span>
-      </div>
-      <section class="evidence" id="evidence-section">
-        <h3>命中依据</h3>
-        <div id="evidence-notes"></div>
-      </section>
-    </div>
-  </dialog>
 </body>
 </html>

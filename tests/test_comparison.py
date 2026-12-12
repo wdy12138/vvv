@@ -330,13 +330,38 @@ class ComparisonTest(unittest.TestCase):
         main = hit("first", (3., 9.), (128., 134.), 90)
         overextended = hit("first", (3., 9.), (128., 134.85), 84)
         nested = hit("first", (5.25, 7.5), (131.25, 133.5), 82)
+        contained_with_different_offset = hit("first", (5., 7.), (126., 128.), 81)
         another_source = hit("second", (3., 9.), (128., 134.), 80)
         repeated_later = hit("first", (10., 16.), (128., 134.), 79)
         alternative_window = hit("first", (3., 9.), (200., 206.), 78)
 
-        hits = [overextended, repeated_later, nested, another_source, main, alternative_window]
+        hits = [overextended, repeated_later, nested, contained_with_different_offset, another_source,
+                main, alternative_window]
         self.assertEqual(_deduplicate_comparison_hits(hits),
                          [main, another_source, repeated_later, alternative_window])
+
+    def test_full_frame_panel_and_unlabelled_match_share_a_timeline(self):
+        region = dict(id=3, x=0, y=0, width=640, height=360, frame_width=640, frame_height=360)
+        outer = dict(reference_video={"id": "episode"}, score=94, kinds=["sscd"],
+                     query=dict(start_s=2., end_s=8.), reference=dict(start_s=19., end_s=25.),
+                     preview={"duration_s": 6.})
+        inner = dict(reference_video={"id": "episode"}, score=91, kinds=["isc21"],
+                     query=dict(start_s=3.4, end_s=8.), reference=dict(start_s=20.35, end_s=24.95),
+                     preview={"duration_s": 4.6})
+        for frame_width in (640, 641):
+            for labelled in ("outer", "inner"):
+                with self.subTest(frame_width=frame_width, labelled=labelled):
+                    hits = {"outer": dict(outer), "inner": dict(inner)}
+                    hits[labelled]["query_region"] = region | {"frame_width": frame_width}
+                    merged, = _deduplicate_comparison_hits([hits["inner"], hits["outer"]])
+                    self.assertEqual(merged["query"], outer["query"])
+                    self.assertEqual(merged["reference"], outer["reference"])
+                    self.assertEqual(merged["route_scores"], {"sscd": 94, "isc21": 91})
+
+        for crop in (region | {"width": 638}, region | {"x": 1, "width": 639},
+                     region | {"height": 180}, {"x": 0, "y": 0, "width": 640, "height": 360}):
+            with self.subTest(crop=crop):
+                self.assertEqual(len(_deduplicate_comparison_hits([outer | {"query_region": crop}, inner])), 2)
 
     def test_fusion_ranks_independent_segment_evidence_once_per_route(self):
         def hit(kind, score, start):

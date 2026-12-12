@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import os
+import random
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -10,7 +13,7 @@ from pathlib import Path
 from .hls import remux_episode
 from .utils import sha256_file
 
-
+logger = logging.getLogger(__name__)
 LOCAL_MEDIA_BUCKET = "@local"
 
 HLS_SCHEMA = """CREATE TABLE IF NOT EXISTS reference_hls_sources (
@@ -319,13 +322,26 @@ class RemoteStorage:
         return json.loads(row["status_payload"]) if row else None
 
     def save_comparison(self, job_id: str, report: dict):
+        for attempt in range(3):
+            try:
+                return self._save_comparison_once(job_id, report)
+            except self.mysql.err.OperationalError as exc:
+                if not exc.args or exc.args[0] != 1213 or attempt == 2:
+                    raise
+                logger.warning("查重结果写入发生死锁，重试事务 job=%s retry=%d", job_id, attempt + 1)
+                time.sleep(random.uniform(0.02, 0.05) * (2 ** attempt))
+
+    def _save_comparison_once(self, job_id: str, report: dict):
         with closing(self.connect()) as db, db:
             job = db.execute(
-                "SELECT id, asset_id FROM analysis_jobs WHERE public_id = ? FOR UPDATE", (job_id,)
+                """SELECT id, asset_id, comparison_summary IS NOT NULL AS has_report
+                   FROM analysis_jobs WHERE public_id = ? FOR UPDATE""", (job_id,)
             ).fetchone()
             if not job or not job["asset_id"]:
                 raise ValueError("待检任务缺少媒体资产")
-            db.execute("DELETE FROM comparison_hits WHERE job_id = ?", (job["id"],))
+            # Summary and hits commit together. A first write must not gap-lock the empty index range.
+            if job["has_report"]:
+                db.execute("DELETE FROM comparison_hits WHERE job_id = ?", (job["id"],))
             for rank, hit in enumerate(report["hits"]):
                 ref = db.execute("SELECT id FROM media_assets WHERE public_id = ?",
                                  (hit["reference_video"]["id"],)).fetchone()
